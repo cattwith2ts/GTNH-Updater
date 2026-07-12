@@ -1,3 +1,5 @@
+this is not mine the author privated their project
+
 # GTNH Updater
 
 **Version 0.2.0-beta**
