@@ -34,6 +34,21 @@ function Get-CachedFile {
 
     $cachedPath = Join-Path $cacheDir $FileName
     if (Test-Path -LiteralPath $cachedPath) {
+        # Validate cached zip files aren't truncated/corrupted (check magic bytes)
+        if ($FileName -match '\.zip$') {
+            try {
+                $bytes = [byte[]]::new(4)
+                $fs = [System.IO.File]::OpenRead($cachedPath)
+                try { $fs.Read($bytes, 0, 4) | Out-Null } finally { $fs.Dispose() }
+                if ($bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4B) {
+                    # Not a valid zip — remove corrupted cache entry
+                    Remove-Item -LiteralPath $cachedPath -Force -ErrorAction SilentlyContinue
+                    return $null
+                }
+            } catch {
+                return $null
+            }
+        }
         return $cachedPath
     }
 
@@ -43,10 +58,11 @@ function Get-CachedFile {
 function Invoke-CachePrune {
     <#
     .SYNOPSIS
-        Remove old cached files, keeping only the 5 most recent by write time.
+        Remove old cached files, keeping the most useful ones.
     .DESCRIPTION
-        Runs silently during startup. Prevents the cache folder from growing
-        indefinitely as users update through multiple versions.
+        Keeps the most recent file per category (server pack, client pack, config pack)
+        plus up to 3 additional recent files. This ensures switching between channels
+        doesn't evict the cache entry you need for the other channel.
     #>
 
     $cacheDir = $script:CacheDir
@@ -54,19 +70,56 @@ function Invoke-CachePrune {
         return
     }
 
-    $maxCachedFiles = 5
-    $cachedFiles = Get-ChildItem -LiteralPath $cacheDir -File | Sort-Object LastWriteTime -Descending
+    $cachedFiles = @(Get-ChildItem -LiteralPath $cacheDir -File | Sort-Object LastWriteTime -Descending)
+    if ($cachedFiles.Count -le 5) { return }
 
-    if ($cachedFiles.Count -gt $maxCachedFiles) {
-        $toDelete = $cachedFiles | Select-Object -Skip $maxCachedFiles
+    # Categorize files and keep the newest of each type
+    $keepFiles = @{}
+
+    foreach ($file in $cachedFiles) {
+        $category = if ($file.Name -match '_Server_') { 'server' }
+                    elseif ($file.Name -match 'Multi_mc_downloads|_Java_') { 'client' }
+                    elseif ($file.Name -match 'nightly|daily|experimental') { 'config' }
+                    else { 'other' }
+
+        $key = $category
+        if (-not $keepFiles.ContainsKey($key)) {
+            $keepFiles[$key] = $file.FullName
+        }
+    }
+
+    # Also keep the 3 most recent files regardless of category
+    $recentKeep = $cachedFiles | Select-Object -First 3 | ForEach-Object { $_.FullName }
+    foreach ($path in $recentKeep) { $keepFiles[$path] = $path }
+
+    # Build the full keep set
+    $keepSet = @{}
+    foreach ($val in $keepFiles.Values) { $keepSet[$val] = $true }
+
+    # Delete everything not in the keep set, but cap total at 8 files max
+    $maxTotal = 8
+    if ($cachedFiles.Count -gt $maxTotal) {
+        $toDelete = $cachedFiles | Where-Object { -not $keepSet.ContainsKey($_.FullName) } |
+            Select-Object -Skip 0  # all non-kept files
         foreach ($file in $toDelete) {
+            # Don't delete if we'd go below maxTotal
+            $remaining = @(Get-ChildItem -LiteralPath $cacheDir -File -ErrorAction SilentlyContinue).Count
+            if ($remaining -le $maxTotal) { break }
             try {
                 Remove-Item -LiteralPath $file.FullName -Force
-                Write-Log "[CACHE] Pruned old cached file: $($file.Name)"
+                Write-Log "[CACHE] Pruned: $($file.Name)"
             }
-            catch {
-                # Silently continue
-            }
+            catch {}
+        }
+    }
+
+    # Remove cached files older than 30 days regardless of count
+    foreach ($file in $cachedFiles) {
+        if (((Get-Date) - $file.LastWriteTime).TotalDays -gt 30) {
+            try {
+                Remove-Item -LiteralPath $file.FullName -Force
+                Write-Log "[CACHE] Expired (>30 days): $($file.Name)"
+            } catch {}
         }
     }
 }
@@ -79,7 +132,7 @@ function Invoke-StartupCleanup {
         Removes:
         - Stale staging folders (staging-*/) from cancelled or failed updates
         - Old nightly updater JARs (keeps only the newest)
-        - Orphaned rollback snapshots in .temp/
+        - Orphaned temp subdirectories (NOT rollback snapshots - those are handled by the main loop)
         Runs silently during startup to prevent disk space accumulation.
     #>
 
@@ -135,22 +188,16 @@ function Invoke-StartupCleanup {
         }
     }
 
-    # Clean orphaned rollback snapshots and temp subdirectories in .temp/
+    # Clean orphaned temp subdirectories in .temp/ (but NOT rollback-* dirs —
+    # those are checked by Invoke-MainLoop immediately after this runs and
+    # cleaned up there after the user is notified).
     $tempDir = $script:TempDir
     if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
-        $rollbackDirs = Get-ChildItem -LiteralPath $tempDir -Directory -Filter 'rollback-*' -ErrorAction SilentlyContinue
-        foreach ($dir in $rollbackDirs) {
-            try {
-                Remove-Item -LiteralPath $dir.FullName -Recurse -Force
-                Write-Log "[CLEANUP] Removed orphaned rollback snapshot: $($dir.Name)"
-            }
-            catch {
-                # Silently continue
-            }
-        }
-
-        # Clean orphaned preserved/, custom-mods/, nightly-custom-mods/ dirs
-        $orphanedDirs = @('preserved', 'custom-mods', 'nightly-custom-mods')
+        # Clean orphaned temp dirs (but NOT rollback-* dirs —
+        # those may contain user data from a crashed update and are handled separately)
+        $orphanedDirs = @('preserved', 'custom-mods', 'nightly-custom-mods',
+            'custom-mods-nightly-server', 'custom-mods-nightly-client',
+            'preserved-nightly-server', 'preserved-nightly-client')
         foreach ($dirName in $orphanedDirs) {
             $orphanPath = Join-Path $tempDir $dirName
             if (Test-Path -LiteralPath $orphanPath) {
@@ -167,6 +214,21 @@ function Invoke-StartupCleanup {
 
     # Prune download cache
     Invoke-CachePrune
+
+    # Clean orphaned .tmp files from interrupted atomic writes
+    $tmpConfigs = Get-ChildItem -LiteralPath $script:ScriptDir -Filter 'gtnh-updater-config*.tmp' -File -ErrorAction SilentlyContinue
+    foreach ($tmp in $tmpConfigs) {
+        try {
+            Remove-Item -LiteralPath $tmp.FullName -Force
+            Write-Log "[CLEANUP] Removed orphaned temp config: $($tmp.Name)"
+        }
+        catch {
+            # Silently continue
+        }
+    }
+
+    # Clean stale lock file is no longer needed - we use FileStream locks now
+    # which are automatically released when the process exits.
 }
 
 function Invoke-CacheMenu {
@@ -203,20 +265,21 @@ function Invoke-CacheMenu {
         }
 
         Write-Host ""
-        Write-MenuOption -Key 'C' -Description 'Clear all cached files'
+        Write-MenuOption -Key '1' -Description 'Clear all cached files'
         Write-MenuOption -Key 'O' -Description 'Open cache folder'
-        Write-MenuOption -Key 'R' -Description 'Return to previous menu'
+        Write-Host ""
+        Write-MenuOption -Key 'R' -Description 'Return'
 
         $choice = Read-MenuChoice -Prompt 'Choose an option'
 
         switch ($choice.ToUpper()) {
-            'C' {
+            '1' {
                 if (Test-Path -LiteralPath $cacheDir) {
                     $cachedFiles = Get-ChildItem -LiteralPath $cacheDir -File
                     if ($cachedFiles.Count -gt 0) {
                         if (Confirm-Action "Delete all $($cachedFiles.Count) cached file(s)?") {
                             try {
-                                Remove-Item -Path (Join-Path $cacheDir '*') -Force
+                                Get-ChildItem -LiteralPath $cacheDir -File | Remove-Item -Force
                                 Write-Success "Cache cleared."
                             }
                             catch {

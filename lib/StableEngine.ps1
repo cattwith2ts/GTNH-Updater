@@ -60,6 +60,7 @@ function Invoke-StableUpdate {
 
     # Initialize cleanup variables upfront so finally blocks are safe
     $customModTempDir = $null
+    $overrideModTempDir = $null
     $preserveTempDir = $null
     $rollbackDir = $null
     $stagingDir = $null
@@ -75,20 +76,72 @@ function Invoke-StableUpdate {
         return
     }
 
-    Write-Header "$($ChannelLabel.Substring(0,1).ToUpper() + $ChannelLabel.Substring(1)) Update - $($Target.ToUpper())"
+    # Block updates if the game/server is running to prevent file corruption
+    $instanceRunning = $false
+    Write-Log "[STABLE] Checking for running instance at: $instancePath"
+    try {
+        if ($IsWindows) {
+            $javaProcs = Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue
+            foreach ($proc in $javaProcs) {
+                if ($proc.CommandLine) {
+                    $normalizedCmd = $proc.CommandLine.Replace('/', '\')
+                    $normalizedPath = $instancePath.Replace('/', '\').TrimEnd('\')
+                    # Match path followed by separator, quote, space, or end — avoids GTNH matching GTNH-Test
+                    if ($normalizedCmd -match [regex]::Escape($normalizedPath) + '[\\\s"''$]') {
+                        $instanceRunning = $true
+                        break
+                    }
+                }
+            }
+        } else {
+            $javaProcs = Get-Process -Name 'java' -ErrorAction SilentlyContinue
+            foreach ($proc in $javaProcs) {
+                $cmdline = Get-Content "/proc/$($proc.Id)/cmdline" -Raw -ErrorAction SilentlyContinue
+                $normalizedPath = $instancePath.TrimEnd('/')
+                if ($cmdline -and $cmdline -match [regex]::Escape($normalizedPath) + '[/\x00\s]') {
+                    $instanceRunning = $true
+                    break
+                }
+            }
+        }
+    } catch {}
+    if (-not $instanceRunning -and $Target -eq 'server') {
+        $sessionLock = Join-Path $instancePath 'world' 'session.lock'
+        if (Test-Path -LiteralPath $sessionLock) {
+            try {
+                $stream = [System.IO.File]::Open($sessionLock, 'Open', 'ReadWrite', 'None')
+                $stream.Dispose()
+            } catch { $instanceRunning = $true }
+        }
+    }
+    if ($instanceRunning) {
+        Write-Host ""
+        Write-Err "Minecraft appears to be running from this instance!"
+        Write-Info "Close the game/server before updating to prevent file corruption."
+        Write-Host ""
+        if (-not (Confirm-Action "Force update anyway? (RISK OF CORRUPTION)")) {
+            return
+        }
+        Write-Warn "Proceeding despite running instance."
+        Write-Log "[STABLE] User forced update despite running instance"
+    }
+
+    $displayLabel = Get-ChannelDisplayName $ChannelLabel
+    Write-Header "$($displayLabel.Substring(0,1).ToUpper() + $displayLabel.Substring(1)) Update - $($Target.ToUpper())"
 
     # ── Step 1: Query latest version ──────────────────────────────────────────
-    Write-Step "Checking for latest $ChannelLabel release..."
 
     if ($Release) {
         $release = $Release
     }
     else {
+        Write-Dots "Checking for latest $ChannelLabel release"
         $release = Get-LatestStableRelease -PackType ($Config.JavaVersion ?? 'java17')
         if (-not $release) {
-            Write-Info "Primary API failed, trying fallback..."
+            Complete-Dots "retrying" -Color DarkYellow
             $release = Get-LatestStableReleaseFallback -PackType ($Config.JavaVersion ?? 'java17')
         }
+        if ($release) { Complete-Dots "ok" }
     }
 
     if (-not $release) {
@@ -98,10 +151,8 @@ function Invoke-StableUpdate {
     }
 
     $latestVersion = $release.Version
-    Write-Info "Latest $ChannelLabel version: $latestVersion"
 
     # ── Step 2: Compare with installed version ────────────────────────────────
-    Write-Step "Comparing versions..."
 
     $installedVersion = $Target -eq 'server' ? $Config.InstalledServerVersion : $Config.InstalledClientVersion
 
@@ -193,7 +244,8 @@ function Invoke-StableUpdate {
                 }
             }
         } catch {
-            # Version parsing failed, skip downgrade check
+            # Version parsing failed - log it but don't block the update
+            Write-Log "[WARN] Version comparison failed: $($_.Exception.Message) (installed=$installedVersion, target=$latestVersion)"
         }
 
         if ($isOlderVersion) {
@@ -229,8 +281,15 @@ function Invoke-StableUpdate {
         }
     }
 
+    # ── Pre-update confirmation: show update plan ──────────────────────────────
+    $confirmed = Show-UpdatePlan -Config $Config -Target $Target -Version $latestVersion -Channel $ChannelLabel -InstancePath $instancePath
+    if (-not $confirmed) {
+        Write-Info "Update cancelled."
+        return
+    }
+
     # ── Step 3: Check cache / download zip ────────────────────────────────────
-    Write-Step "Preparing download..."
+    Write-Phase "Download"
 
     $zipUrl = $Target -eq 'server' ? $release.ServerZipUrl : $release.ClientZipUrl
     $zipName = $Target -eq 'server' ? $release.ServerZipName : $release.ClientZipName
@@ -247,6 +306,29 @@ function Invoke-StableUpdate {
     }
 
     $zipPath = Join-Path $tempDir $zipName
+
+    # Pre-flight disk space check (GTNH zips are typically 400-500 MB)
+    try {
+        $freeSpaceGB = $null
+        if ($IsWindows) {
+            $driveRoot = [System.IO.Path]::GetPathRoot($tempDir)
+            $freeSpaceGB = [math]::Round(([System.IO.DriveInfo]::new($driveRoot)).AvailableFreeSpace / 1GB, 2)
+        } else {
+            $dfOutput = df -B1 $tempDir 2>/dev/null | Select-Object -Last 1
+            if ($dfOutput -match '\s(\d+)\s+\d+%\s') {
+                $freeSpaceGB = [math]::Round([long]$Matches[1] / 1GB, 2)
+            }
+        }
+        if ($freeSpaceGB -and $freeSpaceGB -lt 1.5) {
+            Write-Warn "Low disk space: ${freeSpaceGB} GB free (need ~1.5 GB for download + extraction)"
+            if (-not (Confirm-Action "Continue anyway?")) {
+                Write-Info "Update cancelled."
+                return
+            }
+        }
+    } catch {
+        Write-Log "[WARN] Could not check disk space: $($_.Exception.Message)"
+    }
 
     # Download (checks cache automatically)
     $downloaded = Invoke-FileDownload -Url $zipUrl -OutPath $zipPath -Description "$Target pack zip"
@@ -287,51 +369,76 @@ function Invoke-StableUpdate {
     if ($integrityResult -eq $false) {
         Write-Err "Downloaded file failed integrity check. It may be corrupted."
         Write-Info "Try clearing the cache (Settings > Backups and cache) and downloading again."
-        # Remove the bad file from cache too
+        # Remove the bad file from cache and temp
         $cachedBad = Join-Path $script:CacheDir $zipName
         if (Test-Path -LiteralPath $cachedBad) {
             try { Remove-Item -LiteralPath $cachedBad -Force } catch {}
+        }
+        if (Test-Path -LiteralPath $zipPath) {
+            try { Remove-Item -LiteralPath $zipPath -Force } catch {}
         }
         return
     }
 
     # ── Step 4: Extract to staging folder ─────────────────────────────────────
-    Write-Step "Extracting to staging folder..."
 
     $stagingDir = Join-Path $script:ScriptDir "staging-${Target}-${latestVersion}"
 
     if (Test-Path -LiteralPath $stagingDir) {
-        Write-Info "Staging folder already exists: staging-${Target}-${latestVersion}"
-        Write-Info "Using existing extraction."
+        Write-Info "Using cached staging folder."
     } else {
+        Write-Dots "Extracting pack"
         try {
             Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
             New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
             [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stagingDir, $true)
-            Write-Success "Extracted to: staging-${Target}-${latestVersion}/"
+            Complete-Dots "ok"
         }
         catch {
+            Complete-Dots "failed" -Color Red
             Write-Err "Extraction failed: $($_.Exception.Message)"
             Write-Info "If this keeps happening, try clearing the download cache in Settings."
             Write-Log "[ERROR] Staging extraction failed: $($_.Exception.ToString())"
             if (Test-Path -LiteralPath $stagingDir) {
+                $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
                 Remove-Item -LiteralPath $stagingDir -Recurse -Force
+                $ProgressPreference = $oldProgress
             }
-            # Remove potentially corrupted file from cache
+            # Remove potentially corrupted file from cache and temp
             $cachedCorrupt = Join-Path $script:CacheDir $zipName
             if (Test-Path -LiteralPath $cachedCorrupt) {
-                try {
-                    Remove-Item -LiteralPath $cachedCorrupt -Force
-                    Write-Info "Removed cached file (may be corrupted): $zipName"
-                }
-                catch {}
+                try { Remove-Item -LiteralPath $cachedCorrupt -Force; Write-Info "Removed cached file (may be corrupted): $zipName" } catch {}
+            }
+            if (Test-Path -LiteralPath $zipPath) {
+                try { Remove-Item -LiteralPath $zipPath -Force } catch {}
             }
             return
         }
     }
 
+    # ── Config diff detection (if previous pack zip is cached) ────────────────
+    if ($installedVersion) {
+        $prevRelease = $script:CachedWebsiteReleases | Where-Object { $_.Version -eq $installedVersion } | Select-Object -First 1
+        $prevZipName = $null
+        if ($prevRelease) {
+            $prevZipName = $Target -eq 'server' ? $prevRelease.ServerZipName : $prevRelease.ClientZipName
+        }
+        $prevZipCached = $prevZipName ? (Get-CachedFile -FileName $prevZipName) : $null
+
+        if ($prevZipCached) {
+            Invoke-ConfigDiffDetection `
+                -BaselineZipPath $prevZipCached `
+                -InstancePath    $instancePath `
+                -StagingZipPath  $zipPath `
+                -Config          $Config `
+                -Target          $Target | Out-Null
+        } else {
+            Write-Info "Previous pack zip not cached — config change detection skipped."
+        }
+    }
+
     # ── Step 5: Find mods in staging ──────────────────────────────────────────
-    Write-Step "Analyzing mod changes..."
+    Write-Phase "Mod Changes"
 
     $stagingModsPath = $null
     $searchRoot = $stagingDir
@@ -351,7 +458,7 @@ function Invoke-StableUpdate {
     }
 
     if ($stagingModsPath) {
-        Write-Info "Found new pack mods at: $($stagingModsPath.Replace($stagingDir, 'staging/'))"
+        Write-Log "[STABLE] Found mods at: $stagingModsPath"
     }
 
     $newJars = @()
@@ -372,16 +479,32 @@ function Invoke-StableUpdate {
     Write-Info "Current: $($currentJars.Count) mods | New pack: $($newJars.Count) mods"
 
     # Build base name maps for comparison
+    # If multiple JARs normalize to the same base name, keep the longer filename
+    # (more likely to be the versioned/correct one) and log the collision
     $currentBaseMap = @{}
     foreach ($jar in $currentJars) {
         $base = Get-ModBaseName -FileName $jar.Name
-        $currentBaseMap[$base] = $jar.Name
+        if ($currentBaseMap.ContainsKey($base)) {
+            Write-Log "[STABLE] Base name collision in current mods: '$($jar.Name)' and '$($currentBaseMap[$base])' both normalize to '$base'"
+            if ($jar.Name.Length -gt $currentBaseMap[$base].Length) {
+                $currentBaseMap[$base] = $jar.Name
+            }
+        } else {
+            $currentBaseMap[$base] = $jar.Name
+        }
     }
 
     $newBaseMap = @{}
     foreach ($jar in $newJars) {
         $base = Get-ModBaseName -FileName $jar.Name
-        $newBaseMap[$base] = $jar.Name
+        if ($newBaseMap.ContainsKey($base)) {
+            Write-Log "[STABLE] Base name collision in new pack: '$($jar.Name)' and '$($newBaseMap[$base])' both normalize to '$base'"
+            if ($jar.Name.Length -gt $newBaseMap[$base].Length) {
+                $newBaseMap[$base] = $jar.Name
+            }
+        } else {
+            $newBaseMap[$base] = $jar.Name
+        }
     }
 
     # Get custom mods list from config
@@ -391,18 +514,35 @@ function Invoke-StableUpdate {
         $customBaseNames[(Get-ModBaseName -FileName $mod)] = $true
     }
 
+    # Get override mods list from config
+    $savedOverrideMods = $Target -eq 'server' ? ($Config.OverrideServerMods ?? @()) : ($Config.OverrideClientMods ?? @())
+    $overrideBaseNames = @{}
+    foreach ($mod in $savedOverrideMods) {
+        $overrideBaseNames[(Get-ModBaseName -FileName $mod)] = $mod
+    }
+
     # Categorize mods
     $added = @()
     $removed = @()
     $updated = @()
     $custom = @()
+    $overrideConflicts = @()  # override mods where pack also has a version
 
     foreach ($base in $newBaseMap.Keys) {
         if (-not $currentBaseMap.ContainsKey($base)) {
             $added += $newBaseMap[$base]
         }
         elseif ($currentBaseMap[$base] -ne $newBaseMap[$base]) {
-            $updated += [PSCustomObject]@{ Old = $currentBaseMap[$base]; New = $newBaseMap[$base] }
+            if ($overrideBaseNames.ContainsKey($base)) {
+                # Override mod — pack has a different version, needs user decision
+                $overrideConflicts += [PSCustomObject]@{
+                    YourVersion = $overrideBaseNames[$base]
+                    PackVersion = $newBaseMap[$base]
+                    Base        = $base
+                }
+            } else {
+                $updated += [PSCustomObject]@{ Old = $currentBaseMap[$base]; New = $newBaseMap[$base] }
+            }
         }
     }
 
@@ -457,7 +597,10 @@ function Invoke-StableUpdate {
 
         # ── Step 7: Interactive custom mod marking ────────────────────────────
         Write-Host ""
-        Write-Host "  Any of these your custom mods? They'll be preserved during updates." -ForegroundColor White
+        Write-Host "  $('-' * 56)" -ForegroundColor DarkGray
+        Write-Host "  Any of these your custom mods?" -ForegroundColor White
+        Write-Host "  Custom mods are preserved during updates." -ForegroundColor Gray
+        Write-Host "  $('-' * 56)" -ForegroundColor DarkGray
         $markInput = (Read-UserInput "Mark custom mods (numbers separated by commas, 'a' for all, or Enter to skip)").Trim()
 
         if ($markInput) {
@@ -512,17 +655,23 @@ function Invoke-StableUpdate {
 
     if ($updated.Count -gt 0) {
         Write-Host ""
-        Write-Host "  Mods updated (version change) ($($updated.Count)):" -ForegroundColor Yellow
+        Write-Host "  Mods updated (version change) ($($updated.Count)):" -ForegroundColor Cyan
         $sortedUpdated = @($updated | Sort-Object { $_.New })
         if ($sortedUpdated.Count -le $pageSize) {
             foreach ($entry in $sortedUpdated) {
-                Write-Host "    ~ $($entry.Old) -> $($entry.New)" -ForegroundColor Yellow
+                Write-Host "    ~ " -NoNewline -ForegroundColor DarkYellow
+                Write-Host "$($entry.Old)" -NoNewline -ForegroundColor DarkGray
+                Write-Host " -> " -NoNewline -ForegroundColor Gray
+                Write-Host "$($entry.New)" -ForegroundColor White
             }
         } else {
             for ($p = 0; $p -lt $sortedUpdated.Count; $p += $pageSize) {
                 $end = [math]::Min($p + $pageSize, $sortedUpdated.Count)
                 for ($j = $p; $j -lt $end; $j++) {
-                    Write-Host "    ~ $($sortedUpdated[$j].Old) -> $($sortedUpdated[$j].New)" -ForegroundColor Yellow
+                    Write-Host "    ~ " -NoNewline -ForegroundColor DarkYellow
+                    Write-Host "$($sortedUpdated[$j].Old)" -NoNewline -ForegroundColor DarkGray
+                    Write-Host " -> " -NoNewline -ForegroundColor Gray
+                    Write-Host "$($sortedUpdated[$j].New)" -ForegroundColor White
                 }
                 if ($end -lt $sortedUpdated.Count) {
                     Write-Host "    ... ($end of $($sortedUpdated.Count) shown, press Enter for more)" -ForegroundColor DarkGray
@@ -538,7 +687,27 @@ function Invoke-StableUpdate {
         & $showList ($custom | Sort-Object) '*' 'Cyan'
     }
 
-    if ($added.Count -eq 0 -and $removed.Count -eq 0 -and $updated.Count -eq 0 -and $custom.Count -eq 0) {
+    # ── Override mod conflicts ────────────────────────────────────────────────
+    $keepOverrides = $false
+    if ($overrideConflicts.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Override mods — pack has a different version ($($overrideConflicts.Count)):" -ForegroundColor Magenta
+        foreach ($oc in $overrideConflicts) {
+            Write-Host "    ~ Your version: " -NoNewline -ForegroundColor DarkGray
+            Write-Host "$($oc.YourVersion)" -NoNewline -ForegroundColor Magenta
+            Write-Host "  |  Pack version: " -NoNewline -ForegroundColor DarkGray
+            Write-Host "$($oc.PackVersion)" -ForegroundColor Yellow
+        }
+        Write-Host ""
+        $keepOverrides = Confirm-Action "Keep your override versions?" -DefaultYes
+        if ($keepOverrides) {
+            Write-Info "  Your override versions will be restored after update."
+        } else {
+            Write-Info "  Pack versions will be used."
+        }
+    }
+
+    if ($added.Count -eq 0 -and $removed.Count -eq 0 -and $updated.Count -eq 0 -and $custom.Count -eq 0 -and $overrideConflicts.Count -eq 0) {
         Write-Host ""
         Write-Info "No mod differences detected."
     }
@@ -546,7 +715,7 @@ function Invoke-StableUpdate {
     Write-Host ""
     $diff = $newJars.Count - $currentJars.Count
     $diffLabel = $diff -gt 0 ? "+$diff" : "$diff"
-    Write-Info "Summary: $($added.Count) added, $($removed.Count) removed, $($updated.Count) updated, $($custom.Count) custom  (net: $diffLabel)"
+    Write-Info "Summary: $($added.Count) added, $($removed.Count) removed, $($updated.Count) updated, $($custom.Count) custom$(if ($overrideConflicts.Count -gt 0) { ", $($overrideConflicts.Count) override" })  (net: $diffLabel)"
 
     # Offer search if there are many mods
     $totalChanges = $added.Count + $removed.Count + $updated.Count + $custom.Count
@@ -572,7 +741,8 @@ function Invoke-StableUpdate {
             }
             foreach ($entry in $updated) {
                 if ($entry.Old -ilike "*$searchTerm*" -or $entry.New -ilike "*$searchTerm*") {
-                    Write-Host "    ~ $($entry.Old) -> $($entry.New)" -ForegroundColor Yellow
+                    Write-Host "    ~ " -NoNewline -ForegroundColor DarkYellow
+                    Write-Host "$($entry.Old) -> $($entry.New)" -ForegroundColor White
                     $anyFound = $true
                 }
             }
@@ -586,6 +756,55 @@ function Invoke-StableUpdate {
                 Write-Info "  No mods matching '$searchTerm'."
             }
             Write-Host ""
+        }
+    }
+
+    # ── Stale custom mod check ────────────────────────────────────────────────
+    # Re-check here so the user can fix issues before committing to the update.
+    if ($savedCustomMods.Count -gt 0 -and (Test-Path -LiteralPath $currentModsPath)) {
+        $localBaseNames = @{}
+        foreach ($jar in (Get-ChildItem -LiteralPath $currentModsPath -Filter '*.jar' -File)) {
+            $localBaseNames[(Get-ModBaseName -FileName $jar.Name)] = $jar.Name
+        }
+        $staleEntries = @()
+        foreach ($tracked in $savedCustomMods) {
+            $base = Get-ModBaseName -FileName $tracked
+            if (-not $localBaseNames.ContainsKey($base)) {
+                $staleEntries += $tracked
+            } elseif ($tracked -ne $localBaseNames[$base]) {
+                $staleEntries += $tracked  # filename changed (version bump)
+            }
+        }
+        if ($staleEntries.Count -gt 0) {
+            Write-Host ""
+            Write-Host "  $('-' * 56)" -ForegroundColor DarkGray
+            Write-Warn "$($staleEntries.Count) custom mod(s) have stale entries (missing or renamed):"
+            foreach ($s in $staleEntries) { Write-Host "    - $s" -ForegroundColor DarkYellow }
+            Write-Host "  These will NOT be preserved unless fixed." -ForegroundColor DarkYellow
+            Write-Host "  $('-' * 56)" -ForegroundColor DarkGray
+            Write-Host ""
+            Write-MenuOption "F" "Auto-fix now (update filenames / remove missing)"
+            Write-MenuOption "K" "Continue anyway"
+            $staleChoice = Read-MenuChoice "Choose"
+            if ($staleChoice -eq 'F' -or $staleChoice -eq 'f') {
+                $newList = @($savedCustomMods)
+                foreach ($s in $staleEntries) {
+                    $base = Get-ModBaseName -FileName $s
+                    if ($localBaseNames.ContainsKey($base) -and $localBaseNames[$base] -ne $s) {
+                        # Rename to current filename
+                        $newList = @($newList | ForEach-Object { if ($_ -eq $s) { $localBaseNames[$base] } else { $_ } })
+                        Write-Info "  Updated: $s -> $($localBaseNames[$base])"
+                    } else {
+                        # Remove missing entry
+                        $newList = @($newList | Where-Object { $_ -ne $s })
+                        Write-Info "  Removed: $s"
+                    }
+                }
+                $savedCustomMods = $newList
+                if ($Target -eq 'server') { $Config.CustomServerMods = $newList } else { $Config.CustomClientMods = $newList }
+                Save-Config -Config $Config
+                Write-Success "Custom mods list updated."
+            }
         }
     }
 
@@ -628,22 +847,6 @@ function Invoke-StableUpdate {
 
         switch ($choice.ToUpper()) {
             'A' {
-                # Show backup warning before applying
-                Write-Host ""
-                if ($Target -eq 'server') {
-                    Write-Host "  ╔══════════════════════════════════════════════════════════════╗" -ForegroundColor Red
-                    Write-Host "  ║  Back up your server and make sure it is STOPPED.           ║" -ForegroundColor Red
-                    Write-Host "  ╚══════════════════════════════════════════════════════════════╝" -ForegroundColor Red
-                } else {
-                    Write-Host "  ╔══════════════════════════════════════════════════════════════╗" -ForegroundColor DarkYellow
-                    Write-Host "  ║  Back up your client instance before continuing.            ║" -ForegroundColor DarkYellow
-                    Write-Host "  ╚══════════════════════════════════════════════════════════════╝" -ForegroundColor DarkYellow
-                }
-                Write-Host ""
-                if (-not (Confirm-Action "Ready to apply? Instance is backed up and server is stopped?")) {
-                    Write-Info "Waiting. Choose again when ready."
-                    continue
-                }
                 $applyUpdate = $true
                 break
             }
@@ -653,6 +856,10 @@ function Invoke-StableUpdate {
             }
             'C' {
                 Write-Info "Update cancelled. Staging folder preserved at: $stagingDir"
+                # Clean up the temp zip (already cached; no need to keep the temp copy)
+                if ($zipPath -and (Test-Path -LiteralPath $zipPath)) {
+                    try { Remove-Item -LiteralPath $zipPath -Force } catch {}
+                }
                 return
             }
             default {
@@ -665,15 +872,32 @@ function Invoke-StableUpdate {
     # ── APPLY UPDATE ──────────────────────────────────────────────────────────
     Write-Header "Applying Update"
 
-    $totalSteps = 7
     $customModsToRestore = $savedCustomMods
 
     # ── Backup custom mods to temp ────────────────────────────────────────────
-    Write-Step "Step 1/$totalSteps`: Backing up custom mods..."
 
     $customModTempDir = Join-Path $tempDir 'custom-mods'
     if (Test-Path -LiteralPath $customModTempDir) {
+        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
         Remove-Item -LiteralPath $customModTempDir -Recurse -Force
+        $ProgressPreference = $oldProgress
+    }
+
+    # Also back up override mods to temp (they'll be deleted with mods/ folder)
+    $overrideModTempDir = Join-Path $tempDir 'override-mods'
+    if (Test-Path -LiteralPath $overrideModTempDir) {
+        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+        Remove-Item -LiteralPath $overrideModTempDir -Recurse -Force
+        $ProgressPreference = $oldProgress
+    }
+    if ($keepOverrides -and $overrideConflicts.Count -gt 0 -and (Test-Path -LiteralPath $currentModsPath)) {
+        New-Item -Path $overrideModTempDir -ItemType Directory -Force | Out-Null
+        foreach ($oc in $overrideConflicts) {
+            $src = Join-Path $currentModsPath $oc.YourVersion
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination (Join-Path $overrideModTempDir $oc.YourVersion) -Force
+            }
+        }
     }
 
     if ($customModsToRestore.Count -gt 0 -and (Test-Path -LiteralPath $currentModsPath)) {
@@ -775,11 +999,12 @@ function Invoke-StableUpdate {
     }
 
     # ── Preserve files ────────────────────────────────────────────────────────
-    Write-Step "Step 2/$totalSteps`: Preserving critical files..."
 
     $preserveTempDir = Join-Path $tempDir 'preserved'
     if (Test-Path -LiteralPath $preserveTempDir) {
+        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
         Remove-Item -LiteralPath $preserveTempDir -Recurse -Force
+        $ProgressPreference = $oldProgress
     }
 
     $preserveOk = Invoke-PreserveFiles -InstancePath $instancePath -Target $Target -TempDir $preserveTempDir
@@ -787,44 +1012,31 @@ function Invoke-StableUpdate {
         Write-Warn "Some files could not be preserved. They may be lost during the update."
         if (-not (Confirm-Action "Continue anyway?")) {
             Write-Info "Update cancelled."
-            if ($customModTempDir -and (Test-Path -LiteralPath $customModTempDir)) {
-                try { Remove-Item -LiteralPath $customModTempDir -Recurse -Force } catch {}
-            }
-            if ($preserveTempDir -and (Test-Path -LiteralPath $preserveTempDir)) {
-                try { Remove-Item -LiteralPath $preserveTempDir -Recurse -Force } catch {}
-            }
+            Remove-TempDir $customModTempDir
+            Remove-TempDir $preserveTempDir
             return
         }
     }
     # ── Script-level backup (if enabled) ──────────────────────────────────────
-    $backupOk = Invoke-ScriptBackup -Config $Config -InstancePath $instancePath -Target $Target
+    $backupOk = Invoke-FullInstanceBackup -Config $Config -InstancePath $instancePath -Target $Target -Silent
     if ($backupOk -eq $false) {
         Write-Err "Backup failed. Update cancelled for safety."
         Write-Info "Fix the backup issue or disable backups in Settings, then try again."
         # Clean up temp dirs before aborting
-        if ($customModTempDir -and (Test-Path -LiteralPath $customModTempDir)) {
-            try { Remove-Item -LiteralPath $customModTempDir -Recurse -Force } catch {}
-        }
-        if ($preserveTempDir -and (Test-Path -LiteralPath $preserveTempDir)) {
-            try { Remove-Item -LiteralPath $preserveTempDir -Recurse -Force } catch {}
-        }
+        Remove-TempDir $customModTempDir
+        Remove-TempDir $preserveTempDir
         return
     }
 
     # ── POINT OF NO RETURN ────────────────────────────────────────────────────
-    # Save a rollback snapshot so we can recover if the update fails mid-way
+    # Always save a lightweight rollback snapshot for quick recovery on failure.
+    # This is fast and small (just the folders being deleted), so always worth doing.
     $rollbackDir = Save-RollbackSnapshot -InstancePath $instancePath -Target $Target
     if (-not $rollbackDir) {
-        Write-Warn "Could not save rollback snapshot. If the update fails, you will need your backup."
         if (-not (Confirm-Action "Continue without rollback safety net?")) {
             Write-Info "Update cancelled."
-            # Clean up temp dirs
-            if ($customModTempDir -and (Test-Path -LiteralPath $customModTempDir)) {
-                try { Remove-Item -LiteralPath $customModTempDir -Recurse -Force } catch {}
-            }
-            if ($preserveTempDir -and (Test-Path -LiteralPath $preserveTempDir)) {
-                try { Remove-Item -LiteralPath $preserveTempDir -Recurse -Force } catch {}
-            }
+            Remove-TempDir $customModTempDir
+            Remove-TempDir $preserveTempDir
             return
         }
     }
@@ -834,30 +1046,30 @@ function Invoke-StableUpdate {
 
     try {
         # ── Delete folders ────────────────────────────────────────────────────
-        Write-Step "Step 3/$totalSteps`: Deleting old pack files..."
+        # Note: Save-RollbackSnapshot already MOVED these folders out (for speed).
+        # Invoke-DeleteFolders handles any stragglers (Java17 files, edge cases).
+        Write-Phase "Install"
         $postDeletion = $true
 
         Invoke-DeleteFolders -InstancePath $instancePath -Target $Target -JavaVersion $javaVersion
 
         # ── Move staging to instance ──────────────────────────────────────────
-        Write-Step "Step 4/$totalSteps`: Installing new pack from staging..."
 
         Move-StagingToInstance -StagingDir $stagingDir -DestinationPath $instancePath -Target $Target -JavaVersion $javaVersion
 
         # ── Restore preserved files ───────────────────────────────────────────
-        Write-Step "Step 5/$totalSteps`: Restoring preserved files..."
+        Write-Phase "Finalize"
 
         Invoke-RestoreFiles -InstancePath $instancePath -Target $Target -TempDir $preserveTempDir
 
         # ── Restore custom mods ───────────────────────────────────────────────
-        Write-Step "Step 6/$totalSteps`: Restoring custom mods..."
 
+        $restoredCount = 0
         if ($customModsToRestore.Count -gt 0 -and (Test-Path -LiteralPath $customModTempDir)) {
             $modsDir = Join-Path $instancePath 'mods'
             if (-not (Test-Path -LiteralPath $modsDir)) {
                 New-Item -Path $modsDir -ItemType Directory -Force | Out-Null
             }
-            $restoredCount = 0
             foreach ($modFile in $customModsToRestore) {
                 $source = Join-Path $customModTempDir $modFile
                 if (Test-Path -LiteralPath $source) {
@@ -865,23 +1077,50 @@ function Invoke-StableUpdate {
                     $restoredCount++
                 }
             }
-            Write-Success "Restored $restoredCount custom mod(s)."
-        } else {
-            Write-Info "No custom mods to restore."
+        }
+
+        # ── Restore override mods (if user chose to keep their versions) ──────
+        $overrideRestoredCount = 0
+        if ($keepOverrides -and $overrideConflicts.Count -gt 0 -and (Test-Path -LiteralPath $overrideModTempDir)) {
+            $modsDir = Join-Path $instancePath 'mods'
+            foreach ($oc in $overrideConflicts) {
+                $yourSource = Join-Path $overrideModTempDir $oc.YourVersion
+                if (Test-Path -LiteralPath $yourSource) {
+                    $packDest = Join-Path $modsDir $oc.PackVersion
+                    if (Test-Path -LiteralPath $packDest) {
+                        Remove-Item -LiteralPath $packDest -Force
+                    }
+                    Copy-Item -LiteralPath $yourSource -Destination (Join-Path $modsDir $oc.YourVersion) -Force
+                    $overrideRestoredCount++
+                }
+            }
+        }
+
+        # Combined restore summary
+        if ($restoredCount -gt 0 -or $overrideRestoredCount -gt 0) {
+            $parts = @()
+            if ($restoredCount -gt 0) { $parts += "$restoredCount custom" }
+            if ($overrideRestoredCount -gt 0) { $parts += "$overrideRestoredCount override" }
+            Write-Success "Restored $($parts -join ' + ') mod(s)."
         }
 
         # ── Apply config patches ──────────────────────────────────────────────
-        Write-Step "Step 7/$totalSteps`: Applying config patches..."
 
-        Invoke-ConfigPatches -Config $Config -InstancePath $instancePath -Target $Target
+        $patchResult = $null
+        $patchResult = Invoke-ConfigPatches -Config $Config -InstancePath $instancePath -Target $Target
+
+        # ── Post-launch patch reminder ────────────────────────────────────────
+
+        if ($patchResult -is [PSCustomObject] -and $patchResult.MissingFiles -gt 0) {
+            Write-Warn "$($patchResult.MissingFiles) patch(es) need first launch — re-apply from Settings > Config Patches."
+            Write-Log "[PATCH] $($patchResult.MissingFiles) patch(es) skipped (files not yet generated)"
+        }
 
         # ── Run verification ──────────────────────────────────────────────────
-        Write-Step "Running verification..."
 
         Invoke-Verification -InstancePath $instancePath -Target $Target
 
         # ── Record history, update installed version ──────────────────────────
-        Write-Step "Recording update..."
 
         $historyDetails = "+$($added.Count) -$($removed.Count) ~$($updated.Count)"
         Add-UpdateHistoryEntry -Config $Config -Version $latestVersion -Channel $ChannelLabel -Target $Target -Details $historyDetails
@@ -896,7 +1135,22 @@ function Invoke-StableUpdate {
         $updateSucceeded = $true
 
         Write-Host ""
-        Write-Success "$($ChannelLabel.Substring(0,1).ToUpper() + $ChannelLabel.Substring(1)) update complete! $Target updated to v$latestVersion."
+        Write-Host "  Update complete!" -ForegroundColor Green
+        Write-Host "  $($Target.ToUpper()) -> " -NoNewline -ForegroundColor Gray
+        Write-Host "v$latestVersion" -NoNewline -ForegroundColor Green
+        if ($added.Count -eq 0 -and $removed.Count -eq 0 -and $updated.Count -eq 0) {
+            Write-Host "  (re-installed)" -ForegroundColor DarkGreen
+        } else {
+            Write-Host "  |  $($added.Count) added, $($removed.Count) removed, $($updated.Count) updated" -ForegroundColor Gray
+        }
+        Write-Host ""
+        $openLabel = if ($IsWindows) { "Open $Target folder in Explorer" } else { "Open $Target folder in file manager" }
+        Write-MenuOption "O" $openLabel
+        Write-MenuOption "Enter" "Return to main menu"
+        $postChoice = Read-MenuChoice "Choose"
+        if ($postChoice -eq 'O' -or $postChoice -eq 'o') {
+            try { Open-FolderInFileManager -Path $instancePath } catch { Write-Warn "Could not open folder: $($_.Exception.Message)" }
+        }
     }
     catch {
         if ($postDeletion) {
@@ -942,21 +1196,15 @@ function Invoke-StableUpdate {
     }
     finally {
         # Clean up temp dirs always
-        if ($customModTempDir -and (Test-Path -LiteralPath $customModTempDir)) {
-            try { Remove-Item -LiteralPath $customModTempDir -Recurse -Force } catch {}
-        }
-        if ($preserveTempDir -and (Test-Path -LiteralPath $preserveTempDir)) {
-            try { Remove-Item -LiteralPath $preserveTempDir -Recurse -Force } catch {}
-        }
+        Remove-TempDir $customModTempDir
+        Remove-TempDir $overrideModTempDir
+        Remove-TempDir $preserveTempDir
         # Clean up staging folder on success only; keep on failure/cancel
-        if ($updateSucceeded -and (Test-Path -LiteralPath $stagingDir)) {
-            try { Remove-Item -LiteralPath $stagingDir -Recurse -Force } catch {}
-            Write-Info "Staging folder cleaned up."
+        if ($updateSucceeded) {
+            Remove-TempDir $stagingDir
         }
-        # Clean up rollback snapshot on success (not needed anymore)
-        if ($updateSucceeded -and $rollbackDir -and (Test-Path -LiteralPath $rollbackDir)) {
-            try { Remove-Item -LiteralPath $rollbackDir -Recurse -Force } catch {}
-        }
+        # Keep rollback snapshot until next update (allows user to rollback if game crashes on launch)
+        # if ($updateSucceeded) { Remove-TempDir $rollbackDir }
         # Clean up temp zip file (already cached by Invoke-FileDownload)
         if ($zipPath -and (Test-Path -LiteralPath $zipPath)) {
             try { Remove-Item -LiteralPath $zipPath -Force } catch {}
@@ -992,51 +1240,74 @@ function Move-StagingToInstance {
     }
 
     # Determine the actual content root within staging
+    # Handles single-nested (common) and double-nested (rare, some zip tools) structures
     $contentRoot = $StagingDir
-    $topItems = Get-ChildItem -LiteralPath $StagingDir
-    if ($topItems.Count -eq 1 -and $topItems[0].PSIsContainer) {
-        # Single root folder in staging - check if it contains pack content
+    $maxDepth = 3  # Safety limit to prevent infinite loops on weird zips
+    for ($flattenPass = 0; $flattenPass -lt $maxDepth; $flattenPass++) {
+        $topItems = Get-ChildItem -LiteralPath $contentRoot
+        if ($topItems.Count -ne 1 -or -not $topItems[0].PSIsContainer) { break }
+
+        # Single folder - check if it contains pack content
         $singleDir = $topItems[0].FullName
         $hasPackContent = (Test-Path -LiteralPath (Join-Path $singleDir 'mods')) -or
                           (Test-Path -LiteralPath (Join-Path $singleDir 'config')) -or
                           (Test-Path -LiteralPath (Join-Path $singleDir '.minecraft'))
         if ($hasPackContent) {
             $contentRoot = $singleDir
-            Write-Info "  Staging has root folder: $($topItems[0].Name) - flattening."
-        }
-
-        # For client zips, the content might be inside a .minecraft subfolder
-        $dotMinecraft = Join-Path $contentRoot '.minecraft'
-        if (Test-Path -LiteralPath $dotMinecraft) {
-            # Move instance-root items to parent of DestinationPath
-            $instanceRoot = Split-Path -Parent $DestinationPath
-
-            if ($JavaVersion -eq 'java17') {
-                foreach ($item in $script:ClientJava17InstanceRootItems) {
-                    $srcItem = Join-Path $contentRoot $item
-                    if (Test-Path -LiteralPath $srcItem) {
-                        $destItem = Join-Path $instanceRoot $item
-                        if (Test-Path -LiteralPath $destItem) {
-                            Remove-Item -LiteralPath $destItem -Recurse -Force
-                        }
-                        Move-Item -LiteralPath $srcItem -Destination $destItem -Force
-                        Write-Info "  Moved to instance root: $item"
-                    }
-                }
-            }
-
-            # Use .minecraft as the content root for the destination
-            $contentRoot = $dotMinecraft
+            Write-Info "  Flattening wrapper folder: $($topItems[0].Name)"
+        } else {
+            break  # Single folder but no pack content - stop
         }
     }
 
+    # For client zips, the content might be inside a .minecraft subfolder
+    $dotMinecraft = Join-Path $contentRoot '.minecraft'
+    if (Test-Path -LiteralPath $dotMinecraft) {
+        # Move instance-root items to parent of DestinationPath
+        $instanceRoot = Split-Path -Parent $DestinationPath
+
+        if ($JavaVersion -eq 'java17') {
+            foreach ($item in $script:ClientJava17InstanceRootItems) {
+                $srcItem = Join-Path $contentRoot $item
+                if (Test-Path -LiteralPath $srcItem) {
+                    $destItem = Join-Path $instanceRoot $item
+                    if (Test-Path -LiteralPath $destItem) {
+                        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+                        Remove-Item -LiteralPath $destItem -Recurse -Force
+                        $ProgressPreference = $oldProgress
+                    }
+                    Move-Item -LiteralPath $srcItem -Destination $destItem -Force
+                    Write-Info "  Moved to instance root: $item"
+                }
+            }
+        }
+
+        # Use .minecraft as the content root for the destination
+        $contentRoot = $dotMinecraft
+    }
+
     # Move content root items into destination
+    $moveErrors = @()
     Get-ChildItem -LiteralPath $contentRoot | ForEach-Object {
         $destPath = Join-Path $DestinationPath $_.Name
-        if (Test-Path -LiteralPath $destPath) {
-            Remove-Item -LiteralPath $destPath -Recurse -Force
+        $oldProgress = $ProgressPreference
+        try {
+            if (Test-Path -LiteralPath $destPath) {
+                $ProgressPreference = 'SilentlyContinue'
+                Remove-Item -LiteralPath $destPath -Recurse -Force
+                $ProgressPreference = $oldProgress
+            }
+            Move-Item -LiteralPath $_.FullName -Destination $destPath -Force -ErrorAction Stop
         }
-        Move-Item -LiteralPath $_.FullName -Destination $destPath -Force
+        catch {
+            $ProgressPreference = $oldProgress
+            $moveErrors += $_.Name
+            Write-Log "[ERROR] Failed to move '$($_.Name)': $($_.Exception.Message)"
+        }
+    }
+    if ($moveErrors.Count -gt 0) {
+        Write-Warn "$($moveErrors.Count) item(s) failed to move: $($moveErrors -join ', ')"
+        throw "Pack installation incomplete - $($moveErrors.Count) item(s) failed to move."
     }
 
     Write-Success "Pack installed to: $DestinationPath"
@@ -1050,7 +1321,9 @@ function Move-StagingToInstance {
             if (Test-Path -LiteralPath $extractedItem) {
                 $destItem = Join-Path $instanceRoot $item
                 if (Test-Path -LiteralPath $destItem) {
+                    $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
                     Remove-Item -LiteralPath $destItem -Recurse -Force
+                    $ProgressPreference = $oldProgress
                 }
                 Move-Item -LiteralPath $extractedItem -Destination $destItem -Force
                 Write-Info "  Moved to instance root: $item"
@@ -1089,17 +1362,23 @@ function Invoke-DeleteFolders {
     foreach ($folder in $foldersToDelete) {
         $folderPath = Join-Path $InstancePath $folder
         if (Test-Path -LiteralPath $folderPath) {
+            Write-Host "  $folder/" -NoNewline -ForegroundColor Gray
             try {
+                $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
                 Remove-Item -LiteralPath $folderPath -Recurse -Force
+                $ProgressPreference = $oldProgress
+                Write-Host " ✓" -ForegroundColor DarkGreen
             }
             catch {
+                $ProgressPreference = $oldProgress
+                Write-Host " ✗" -ForegroundColor Red
                 Write-Err "Failed to delete $folder/: $($_.Exception.Message)"
                 throw
             }
         }
     }
 
-    # Java 17+ specific deletions
+    # Java 17+ specific deletions (non-critical — warn but don't abort if locked)
     if ($JavaVersion -eq 'java17') {
         if ($Target -eq 'server') {
             foreach ($file in $script:ServerJava17FilesToDelete) {
@@ -1109,8 +1388,8 @@ function Invoke-DeleteFolders {
                         Remove-Item -LiteralPath $filePath -Force
                     }
                     catch {
-                        Write-Err "Failed to delete $file`: $($_.Exception.Message)"
-                        throw
+                        Write-Warn "Could not delete $file (may be locked): $($_.Exception.Message)"
+                        Write-Log "[DELETE] Non-critical: failed to delete $file - $($_.Exception.Message)"
                     }
                 }
             }
@@ -1120,11 +1399,14 @@ function Invoke-DeleteFolders {
                 $itemPath = Join-Path $instanceRoot $item
                 if (Test-Path -LiteralPath $itemPath) {
                     try {
+                        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
                         Remove-Item -LiteralPath $itemPath -Recurse -Force
+                        $ProgressPreference = $oldProgress
                     }
                     catch {
-                        Write-Err "Failed to delete $item at instance root: $($_.Exception.Message)"
-                        throw
+                        $ProgressPreference = $oldProgress
+                        Write-Warn "Could not delete $item at instance root (may be locked): $($_.Exception.Message)"
+                        Write-Log "[DELETE] Non-critical: failed to delete $item - $($_.Exception.Message)"
                     }
                 }
             }

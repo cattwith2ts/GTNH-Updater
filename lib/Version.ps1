@@ -1,1 +1,1 @@
-$script:UpdaterVersion = '0.2.0-beta'
+$script:UpdaterVersion = '0.5.2-beta'

@@ -32,7 +32,7 @@ function Find-JavaInstallations {
         Array of [PSCustomObject]@{ Path; MajorVersion; VersionText }
     #>
 
-    Write-Step "Scanning for Java installations..."
+    Write-Dots "Scanning for Java installations"
 
     $found = @{}  # Use hashtable to deduplicate by resolved path
     $javaBinaryName = if ($IsWindows) { 'java.exe' } else { 'java' }
@@ -118,14 +118,17 @@ function Find-JavaInstallations {
         $pathJava = Get-Command 'java' -ErrorAction SilentlyContinue
         if ($pathJava) {
             $resolved = $pathJava.Source
-            # Resolve symlinks on Linux
+            # Resolve symlinks on Linux (follow chain up to 10 levels)
             if ($IsLinux -and $resolved) {
                 try {
-                    $resolvedTarget = (Get-Item -LiteralPath $resolved).Target
-                    if ($resolvedTarget) { $resolved = $resolvedTarget }
+                    $maxHops = 10
+                    for ($hop = 0; $hop -lt $maxHops; $hop++) {
+                        $target = (Get-Item -LiteralPath $resolved).Target
+                        if ($target) { $resolved = $target } else { break }
+                    }
                 }
                 catch {
-                    # Keep original path
+                    # Keep whatever we resolved so far
                 }
             }
             if ($resolved -and (-not $found.ContainsKey($resolved))) {
@@ -143,7 +146,18 @@ function Find-JavaInstallations {
 
     foreach ($javaExe in $found.Keys) {
         try {
-            $versionOutput = & $javaExe -version 2>&1 | Out-String
+            # Run java -version with a timeout to avoid hanging on broken installs
+            $stderrFile = [System.IO.Path]::GetTempFileName()
+            $proc = Start-Process -FilePath $javaExe -ArgumentList '-version' -PassThru -NoNewWindow `
+                -RedirectStandardError $stderrFile -ErrorAction Stop
+            if (-not $proc.WaitForExit(5000)) {
+                try { $proc.Kill() } catch {}
+                try { Remove-Item -LiteralPath $stderrFile -Force } catch {}
+                continue
+            }
+            $versionOutput = Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue
+            try { Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue } catch {}
+            if (-not $versionOutput) { continue }
             $majorVersion = 0
             if ($versionOutput -match '"(\d+)') {
                 $majorVersion = [int]$Matches[1]
@@ -175,7 +189,7 @@ function Find-JavaInstallations {
     # Sort by MajorVersion descending
     $results = $results | Sort-Object -Property MajorVersion -Descending
 
-    Write-Info "Found $($results.Count) Java installation(s)."
+    Complete-Dots "$($results.Count) found"
     return $results
 }
 
@@ -236,14 +250,49 @@ function Get-InstalledGtnhVersion {
         [Parameter(Mandatory)][string]$InstancePath
     )
 
-    # Method 1: gtnh_version.txt (written by the nightly updater JAR)
+    # Method 1a: Native nightly state file (our updater's state tracking)
+    $nativeStateFile = Join-Path $InstancePath '.gtnh-nightly-state.json'
+    if (Test-Path -LiteralPath $nativeStateFile) {
+        try {
+            $nativeState = Get-Content -LiteralPath $nativeStateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($nativeState.InstalledVersion) {
+                return $nativeState.InstalledVersion
+            }
+        } catch {
+            # Fall through to next method
+        }
+    }
+
+    # Method 1b: Caedis daily updater state file (legacy, for instances previously managed by Caedis)
+    # Check at instance root (server) or parent of .minecraft (client)
+    $stateFile = Join-Path $InstancePath '.gtnh-daily-updater.json'
+    $parentStateFile = Join-Path (Split-Path -Parent $InstancePath) '.gtnh-daily-updater.json'
+    $stateToCheck = if (Test-Path -LiteralPath $stateFile) { $stateFile }
+                    elseif (Test-Path -LiteralPath $parentStateFile) { $parentStateFile }
+                    else { $null }
+    if ($stateToCheck) {
+        try {
+            $stateContent = Get-Content -LiteralPath $stateToCheck -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($stateContent.configVersion) {
+                return $stateContent.configVersion
+            }
+        } catch {
+            # Fall through to next method
+        }
+    }
+
+    # Method 2: gtnh_version.txt (written by the old nightly updater JAR)
     $versionFile = Join-Path $InstancePath 'gtnh_version.txt'
     if (Test-Path -LiteralPath $versionFile) {
         try {
             $content = (Get-Content -LiteralPath $versionFile -Raw -ErrorAction Stop).Trim()
-            # Validate it looks like a version (at least X.Y format)
+            # Validate it looks like a version (at least X.Y format or GTNH-date+build format)
             if ($content -and $content -match '^\d+\.\d+') {
                 return $content
+            }
+            # GTNH nightly updater format: GTNH-2026-05-01+490 -> convert to nightly-2026-05-01
+            if ($content -and $content -match '^GTNH-(\d{4}-\d{2}-\d{2})') {
+                return "nightly-$($Matches[1])"
             }
         }
         catch {
@@ -305,7 +354,7 @@ function Find-ServerInstances {
         Array of [PSCustomObject]@{ Name; Path; Version }
     #>
 
-    Write-Step "Scanning for GTNH server instances..."
+    Write-Dots "Scanning for GTNH server instances"
 
     $results = @()
     $foundPaths = @{}  # Deduplicate
@@ -332,6 +381,7 @@ function Find-ServerInstances {
 
         foreach ($drive in $drives) {
             $driveRoot = $drive.Root
+            Write-Host "`r  Scanning $driveRoot...          " -NoNewline -ForegroundColor DarkGray
 
             # Check common paths
             foreach ($subPath in $commonPaths) {
@@ -413,7 +463,18 @@ function Find-ServerInstances {
             if (-not (Test-Path -LiteralPath $searchRoot)) { continue }
 
             try {
-                $serverProps = Get-ChildItem -LiteralPath $searchRoot -Filter 'server.properties' -Recurse -Depth 4 -ErrorAction SilentlyContinue
+                # Exclude common large directories that won't contain Minecraft servers
+                $excludeDirs = @('.cache', 'node_modules', '.npm', '.local/lib', 'Downloads',
+                    '.steam', '.var', 'snap', '.gradle', '.m2', '.cargo', '.rustup')
+                $serverProps = Get-ChildItem -LiteralPath $searchRoot -Filter 'server.properties' -Recurse -Depth 4 -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $path = $_.FullName
+                        $excluded = $false
+                        foreach ($ex in $excludeDirs) {
+                            if ($path -like "*/$ex/*" -or $path -like "*\$ex\*") { $excluded = $true; break }
+                        }
+                        -not $excluded
+                    }
 
                 foreach ($prop in $serverProps) {
                     $instanceDir = $prop.DirectoryName
@@ -440,7 +501,8 @@ function Find-ServerInstances {
         }
     }
 
-    Write-Info "Found $($results.Count) GTNH server instance(s)."
+    Write-Host "`r                                        " -NoNewline  # Clear progress line
+    Complete-Dots "$($results.Count) found"
     return $results
 }
 
@@ -457,7 +519,7 @@ function Find-PrismInstances {
         Array of [PSCustomObject]@{ Name; Path; Version }
     #>
 
-    Write-Step "Scanning for GTNH client instances..."
+    Write-Dots "Scanning for GTNH client instances"
 
     $results = @()
 
@@ -505,6 +567,8 @@ function Find-PrismInstances {
             # Flatpak locations
             (Join-Path $HOME '.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances')
             (Join-Path $HOME '.var/app/org.polymc.PolyMC/data/PolyMC/instances')
+            # Snap locations
+            (Join-Path $HOME 'snap/prismlauncher/common/.local/share/PrismLauncher/instances')
         )
     }
 
@@ -555,6 +619,6 @@ function Find-PrismInstances {
         }
     }
 
-    Write-Info "Found $($results.Count) GTNH client instance(s)."
+    Complete-Dots "$($results.Count) found"
     return $results
 }

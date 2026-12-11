@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # Group 5: Setup Wizard - First-run interactive configuration
 # ============================================================================
 # Functions:
@@ -17,26 +17,169 @@
 # Steps 3/4 are skipped based on the user's answer in step 2.
 # ============================================================================
 
-function Test-GtnhPath {
+function Resolve-InstancePath {
     <#
     .SYNOPSIS
-        Validate a path looks like a GTNH instance and warn if not.
+        Resolve a user-provided path to the actual game root directory.
+    .DESCRIPTION
+        Users often paste a parent directory instead of the actual game root.
+        This function checks if the given path directly contains mods/ (game root).
+        If not, it searches common child folder names for the game root:
+          - .minecraft (Prism/MultiMC/PolyMC client instances)
+          - minecraft (some setups)
+          - Minecraft (AMP and other server panels)
+          - server (common standalone naming)
+        Returns the resolved path if found, or the original path if it already
+        looks correct or no child match is found.
     .PARAMETER Path
-        The path to check.
+        The user-provided path.
     .PARAMETER Target
-        'server' or 'client' - affects what we look for.
+        'server' or 'client' - affects which child folders to prioritize.
     .OUTPUTS
-        $true if the path looks valid or the user confirms anyway.
+        PSCustomObject with ResolvedPath and WasResolved boolean.
     #>
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateSet('server', 'client')][string]$Target
     )
 
+    # If the path directly has mods/, it's already the game root
+    $modsDir = Join-Path $Path 'mods'
+    if (Test-Path -LiteralPath $modsDir) {
+        return [PSCustomObject]@{ ResolvedPath = $Path; WasResolved = $false }
+    }
+
+    # Common child folder names that might be the actual game root
+    # Ordered by likelihood per target type
+    $childCandidates = if ($Target -eq 'client') {
+        @('.minecraft', 'minecraft', '.minecraft64', 'Minecraft')
+    }
+    else {
+        @('Minecraft', 'minecraft', 'server', 'Server', '.minecraft')
+    }
+
+    foreach ($child in $childCandidates) {
+        $candidatePath = Join-Path $Path $child
+        if (Test-Path -LiteralPath $candidatePath) {
+            $candidateMods = Join-Path $candidatePath 'mods'
+            if (Test-Path -LiteralPath $candidateMods) {
+                return [PSCustomObject]@{ ResolvedPath = $candidatePath; WasResolved = $true }
+            }
+        }
+    }
+
+    # No child match found - also try one level deeper for nested structures
+    # (e.g., AMP: Instances/GTNH01/Minecraft/ where user pastes Instances/GTNH01/)
+    try {
+        $subDirs = Get-ChildItem -LiteralPath $Path -Directory -ErrorAction SilentlyContinue | Select-Object -First 20
+        foreach ($dir in $subDirs) {
+            $subMods = Join-Path $dir.FullName 'mods'
+            if (Test-Path -LiteralPath $subMods) {
+                # Verify it looks like a game directory (has config/ too, not just a random mods/ folder)
+                $subConfig = Join-Path $dir.FullName 'config'
+                if (Test-Path -LiteralPath $subConfig) {
+                    return [PSCustomObject]@{ ResolvedPath = $dir.FullName; WasResolved = $true }
+                }
+            }
+        }
+    }
+    catch {
+        # Access denied or other error scanning children - just return original
+    }
+
+    # Return original path unchanged
+    return [PSCustomObject]@{ ResolvedPath = $Path; WasResolved = $false }
+}
+
+function Test-JavaBinary {
+    <#
+    .SYNOPSIS
+        Validate that a path points to an actual Java binary.
+    .DESCRIPTION
+        Checks that the file exists, has the expected name (java or java.exe),
+        and responds to -version. Returns $true if valid, $false otherwise.
+    .PARAMETER Path
+        The file path to validate.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+
+    # Check it's a file, not a directory
+    if ((Get-Item -LiteralPath $Path).PSIsContainer) {
+        Write-Warn "Path is a directory, not a file. Point to the java binary itself."
+        return $false
+    }
+
+    # Check filename looks like java
+    $fileName = Split-Path -Leaf $Path
+    $validNames = @('java', 'java.exe')
+    if ($fileName.ToLower() -notin $validNames) {
+        Write-Warn "File is '$fileName' - expected 'java' or 'java.exe'."
+        return (Confirm-Action "Use this path anyway?")
+    }
+
+    # Try running java -version to verify it works
+    try {
+        $stderrFile = [System.IO.Path]::GetTempFileName()
+        $proc = Start-Process -FilePath $Path -ArgumentList '-version' -Wait -PassThru -NoNewWindow `
+            -RedirectStandardError $stderrFile -ErrorAction Stop
+        # Clean up the temp file
+        try { Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue } catch {}
+        if ($proc.ExitCode -eq 0) {
+            return $true
+        }
+        Write-Warn "Java at this path returned exit code $($proc.ExitCode)."
+        return (Confirm-Action "Use this path anyway?")
+    }
+    catch {
+        # Clean up temp file on error path too
+        if ($stderrFile -and (Test-Path -LiteralPath $stderrFile)) {
+            try { Remove-Item -LiteralPath $stderrFile -Force } catch {}
+        }
+        Write-Warn "Could not execute Java at this path: $($_.Exception.Message)"
+        return (Confirm-Action "Use this path anyway?")
+    }
+}
+
+function Test-GtnhPath {
+    <#
+    .SYNOPSIS
+        Validate a path looks like a GTNH instance, auto-resolving if needed.
+    .DESCRIPTION
+        First tries to resolve the path to the actual game root (in case the user
+        pasted a parent directory). Then validates the resolved path has the expected
+        structure. Returns the resolved path via [ref] if it was auto-corrected.
+    .PARAMETER Path
+        The path to check (passed by reference so it can be updated if resolved).
+    .PARAMETER Target
+        'server' or 'client' - affects what we look for.
+    .OUTPUTS
+        $true if the path looks valid or the user confirms anyway.
+        The $Path variable is updated in-place if auto-resolved.
+    #>
+    param(
+        [Parameter(Mandatory)][ref]$Path,
+        [Parameter(Mandatory)][ValidateSet('server', 'client')][string]$Target
+    )
+
+    $inputPath = $Path.Value
+
+    # Try to resolve to the actual game root
+    $resolved = Resolve-InstancePath -Path $inputPath -Target $Target
+    if ($resolved.WasResolved) {
+        Write-Info "Auto-detected game root: $($resolved.ResolvedPath)"
+        Write-Info "  (resolved from: $inputPath)"
+        $Path.Value = $resolved.ResolvedPath
+        $inputPath = $resolved.ResolvedPath
+    }
+
     $issues = @()
 
     # Check for mods/ folder
-    $modsPath = Join-Path $Path 'mods'
+    $modsPath = Join-Path $inputPath 'mods'
     if (-not (Test-Path -LiteralPath $modsPath)) {
         $issues += "No mods/ folder found"
     } else {
@@ -47,14 +190,14 @@ function Test-GtnhPath {
     }
 
     # Check for config/ folder
-    $configPath = Join-Path $Path 'config'
+    $configPath = Join-Path $inputPath 'config'
     if (-not (Test-Path -LiteralPath $configPath)) {
         $issues += "No config/ folder found"
     }
 
     # Server-specific checks
     if ($Target -eq 'server') {
-        $serverProps = Join-Path $Path 'server.properties'
+        $serverProps = Join-Path $inputPath 'server.properties'
         if (-not (Test-Path -LiteralPath $serverProps)) {
             $issues += "No server.properties found"
         }
@@ -97,7 +240,7 @@ function Invoke-InteractiveSetup {
     # ========================================================================
     # Step 1: Java Detection
     # ========================================================================
-    Write-Header "Step 1/7: Java Installation"
+    Write-Header "Java Installation"
 
     $javaInstalls = Find-JavaInstallations
 
@@ -118,6 +261,7 @@ function Invoke-InteractiveSetup {
             Write-MenuOption "$($i + 1)" $label
         }
         Write-MenuOption "M" "Enter path manually"
+        Write-MenuOption "S" "Skip"
 
         $javaBinaryName = if ($IsWindows) { 'java.exe' } else { 'java' }
         $defaultHint = $recommendedIdx -ge 0 ? " [default: $($recommendedIdx + 1)]" : ""
@@ -127,6 +271,9 @@ function Invoke-InteractiveSetup {
         if ([string]::IsNullOrEmpty($javaChoice) -and $recommendedIdx -ge 0) {
             $config.JavaPath = $javaInstalls[$recommendedIdx].Path
         }
+        elseif ($javaChoice -eq 'S' -or $javaChoice -eq 's') {
+            Write-Info "Java configuration skipped."
+        }
         elseif ($javaChoice -eq 'M' -or $javaChoice -eq 'm') {
             $javaPrompt = if ($IsWindows) { "Enter the full path to java.exe (not javaw.exe)" } else { "Enter the full path to the java binary" }
             $javaPath = Read-UserInput $javaPrompt
@@ -135,7 +282,11 @@ function Invoke-InteractiveSetup {
                 $javaPath = Read-UserInput $javaPrompt
             }
             if ($javaPath) {
-                $config.JavaPath = $javaPath
+                if (Test-JavaBinary -Path $javaPath) {
+                    $config.JavaPath = $javaPath
+                } else {
+                    Write-Info "Java path not set."
+                }
             }
         }
         else {
@@ -159,7 +310,11 @@ function Invoke-InteractiveSetup {
                 $javaPath = Read-UserInput $javaPrompt2
             }
             if ($javaPath) {
-                $config.JavaPath = $javaPath
+                if (Test-JavaBinary -Path $javaPath) {
+                    $config.JavaPath = $javaPath
+                } else {
+                    Write-Info "Java path not set."
+                }
             }
         }
     }
@@ -171,7 +326,7 @@ function Invoke-InteractiveSetup {
     # ========================================================================
     # Step 2: What are you managing?
     # ========================================================================
-    Write-Header "Step 2/7: What do you manage?"
+    Write-Header "What do you manage?"
 
     Write-Info "What will you use this updater for?"
     Write-MenuOption "1" "Server only (dedicated server, no client on this machine)"
@@ -184,6 +339,7 @@ function Invoke-InteractiveSetup {
 
     # Default to both if invalid input
     if (-not $wantServer -and -not $wantClient) {
+        Write-Info "Defaulting to both server and client."
         $wantServer = $true
         $wantClient = $true
     }
@@ -192,7 +348,7 @@ function Invoke-InteractiveSetup {
     # Step 3: Server Instance Detection (skipped if not managing a server)
     # ========================================================================
     if ($wantServer) {
-    Write-Header "Step 3/7: GTNH Server Instance"
+    Write-Header "GTNH Server Instance"
 
     $serverInstances = Find-ServerInstances
 
@@ -218,7 +374,7 @@ function Invoke-InteractiveSetup {
                 Write-Warn "Path not found: $serverPath"
                 $serverPath = Read-UserInput "Enter the full path to your GTNH server root folder"
             }
-            if ($serverPath -and (Test-GtnhPath -Path $serverPath -Target 'server')) {
+            if ($serverPath -and (Test-GtnhPath -Path ([ref]$serverPath) -Target 'server')) {
                 $config.ServerPath = $serverPath
             }
         }
@@ -245,7 +401,7 @@ function Invoke-InteractiveSetup {
                 Write-Warn "Path not found: $serverPath"
                 $serverPath = Read-UserInput "Enter the full path to your GTNH server root folder"
             }
-            if ($serverPath -and (Test-GtnhPath -Path $serverPath -Target 'server')) {
+            if ($serverPath -and (Test-GtnhPath -Path ([ref]$serverPath) -Target 'server')) {
                 $config.ServerPath = $serverPath
             }
         }
@@ -263,7 +419,7 @@ function Invoke-InteractiveSetup {
     # Step 4: Client Instance Detection (skipped if not managing a client)
     # ========================================================================
     if ($wantClient) {
-    Write-Header "Step 4/7: GTNH Client Instance (Prism Launcher)"
+    Write-Header "GTNH Client Instance"
 
     $clientInstances = Find-PrismInstances
 
@@ -289,7 +445,7 @@ function Invoke-InteractiveSetup {
                 Write-Warn "Path not found: $clientPath"
                 $clientPath = Read-UserInput "Enter the full path to your GTNH .minecraft folder"
             }
-            if ($clientPath -and (Test-GtnhPath -Path $clientPath -Target 'client')) {
+            if ($clientPath -and (Test-GtnhPath -Path ([ref]$clientPath) -Target 'client')) {
                 $config.ClientInstancePath = $clientPath
             }
         }
@@ -316,7 +472,7 @@ function Invoke-InteractiveSetup {
                 Write-Warn "Path not found: $clientPath"
                 $clientPath = Read-UserInput "Enter the full path to your GTNH .minecraft folder"
             }
-            if ($clientPath -and (Test-GtnhPath -Path $clientPath -Target 'client')) {
+            if ($clientPath -and (Test-GtnhPath -Path ([ref]$clientPath) -Target 'client')) {
                 $config.ClientInstancePath = $clientPath
             }
         }
@@ -333,11 +489,11 @@ function Invoke-InteractiveSetup {
     # ========================================================================
     # Step 5: Preferences
     # ========================================================================
-    Write-Header "Step 5/7: Preferences"
+    Write-Header "Preferences"
 
     # Default channel
     Write-Info "Select default update channel:"
-    Write-MenuOption "1" "Stable (official releases from gtnewhorizons.com)"
+    Write-MenuOption "1" "Release (stable, beta, and RC versions from gtnewhorizons.com)"
     Write-MenuOption "2" "Daily (dev builds, updated daily)"
     Write-MenuOption "3" "Experimental (bleeding edge, may be unstable)"
 
@@ -348,7 +504,7 @@ function Invoke-InteractiveSetup {
         '3' { 'experimental' }
         default { $config.DefaultChannel ?? 'stable' }
     }
-    Write-Success "Default channel: $($config.DefaultChannel)"
+    Write-Success "Default channel: $(Get-ChannelDisplayName $config.DefaultChannel)"
 
     # Server pack type
     Write-Info ""
@@ -382,10 +538,12 @@ function Invoke-InteractiveSetup {
     if ($serverDetected -or $clientDetected) {
         Write-Host ""
         if ($serverDetected) {
-            Write-Success "Detected server version: $serverDetected"
+            $serverDisplay = $serverDetected -replace 'nightly-', '' -replace 'experimental-', ''
+            Write-Success "Detected server version: $serverDisplay"
         }
         if ($clientDetected) {
-            Write-Success "Detected client version: $clientDetected"
+            $clientDisplay = $clientDetected -replace 'nightly-', '' -replace 'experimental-', ''
+            Write-Success "Detected client version: $clientDisplay"
         }
 
         if ($serverDetected -and $clientDetected -and $serverDetected -ne $clientDetected) {
@@ -397,20 +555,24 @@ function Invoke-InteractiveSetup {
         if ($hasServer) {
             $serverVersion = $null
             do {
-                $input = Read-UserInput "Server version" -Default ($serverDetected ?? '')
-                if (-not $input -or $input -eq ($serverDetected ?? '')) { $serverVersion = $serverDetected; break }
-                if ($input -match '^\d+\.\d+\.\d+') { $serverVersion = $input }
-                else { Write-Warn "Please enter a full version like 2.8.4, not just a number." }
+                $verInput = Read-UserInput "Server version" -Default ($serverDetected ?? '')
+                if (-not $verInput -or $verInput -eq ($serverDetected ?? '')) { $serverVersion = $serverDetected; break }
+                if ($verInput -match '^(?:GTNH-)?(\d{4}-\d{2}-\d{2})') { $serverVersion = "nightly-$($Matches[1])"; break }
+                if ($verInput -match '^nightly-') { $serverVersion = $verInput; break }
+                if ($verInput -match '^\d+\.\d+\.\d+([-_](beta|rc|pre)[-_]?\d*)?$') { $serverVersion = $verInput }
+                else { Write-Warn "Enter a version like 2.8.4 or 2026-05-01. Daily users can press Enter to skip." }
             } while (-not $serverVersion)
             if ($serverVersion) { $config.InstalledServerVersion = $serverVersion }
         }
         if ($hasClient) {
             $clientVersion = $null
             do {
-                $input = Read-UserInput "Client version" -Default ($clientDetected ?? '')
-                if (-not $input -or $input -eq ($clientDetected ?? '')) { $clientVersion = $clientDetected; break }
-                if ($input -match '^\d+\.\d+\.\d+') { $clientVersion = $input }
-                else { Write-Warn "Please enter a full version like 2.8.4, not just a number." }
+                $verInput = Read-UserInput "Client version" -Default ($clientDetected ?? '')
+                if (-not $verInput -or $verInput -eq ($clientDetected ?? '')) { $clientVersion = $clientDetected; break }
+                if ($verInput -match '^(?:GTNH-)?(\d{4}-\d{2}-\d{2})') { $clientVersion = "nightly-$($Matches[1])"; break }
+                if ($verInput -match '^nightly-') { $clientVersion = $verInput; break }
+                if ($verInput -match '^\d+\.\d+\.\d+([-_](beta|rc|pre)[-_]?\d*)?$') { $clientVersion = $verInput }
+                else { Write-Warn "Enter a version like 2.8.4 or 2026-05-01. Daily users can press Enter to skip." }
             } while (-not $clientVersion)
             if ($clientVersion) { $config.InstalledClientVersion = $clientVersion }
         }
@@ -423,17 +585,30 @@ function Invoke-InteractiveSetup {
         }
     } else {
         Write-Info ""
-        Write-Info "Current GTNH version (leave blank if unsure):"
+        Write-Info "Current GTNH version (leave blank if unsure or on daily/experimental):"
         Write-Host "  Examples: " -NoNewline -ForegroundColor Gray
         Write-Host "2.8.4" -NoNewline -ForegroundColor Cyan
-        Write-Host " or " -NoNewline -ForegroundColor Gray
+        Write-Host ", " -NoNewline -ForegroundColor Gray
         Write-Host "2.8.0-beta-4" -ForegroundColor Cyan
+        Write-Info "  (Daily/experimental users: skip this and just run an update)"
         $currentVersion = $null
         do {
-            $input = Read-UserInput "Current GTNH version"
-            if (-not $input) { break }
-            if ($input -match '^\d+\.\d+\.\d+') { $currentVersion = $input }
-            else { Write-Warn "Please enter a full version like 2.8.4, not just a number." }
+            $verInput = Read-UserInput "Current GTNH version"
+            if (-not $verInput) { break }
+            if ($verInput -match '^(?:GTNH-)?(\d{4}-\d{2}-\d{2})') {
+                $currentVersion = "nightly-$($Matches[1])"
+                Write-Info "  Recognized as dev build: $($Matches[1])"
+                break
+            }
+            if ($verInput -match '^\d+\.\d+\.\d+([-_](beta|rc|pre)[-_]?\d*)?$') { $currentVersion = $verInput }
+            elseif ($verInput -match '\d{4}-\d{2}-\d{2}') {
+                # Accept any format with a date in it as a nightly indicator
+                $dateMatch = [regex]::Match($verInput, '\d{4}-\d{2}-\d{2}').Value
+                $currentVersion = "nightly-$dateMatch"
+                Write-Info "  Recognized as dev build: $dateMatch"
+                break
+            }
+            else { Write-Warn "Enter a version like 2.8.4 or 2.8.0-beta-4. Daily users can leave blank." }
         } while (-not $currentVersion)
         if ($currentVersion) {
             if ($hasServer) { $config.InstalledServerVersion = $currentVersion }
@@ -515,6 +690,7 @@ function Invoke-InteractiveSetup {
                 }
 
                 # Read mod filenames from zip
+                $scanZip = $null
                 try {
                     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
                     $scanZip = [System.IO.Compression.ZipFile]::OpenRead($scanZipPath)
@@ -524,13 +700,13 @@ function Invoke-InteractiveSetup {
                             $officialModFiles += $Matches[1]
                         }
                     }
-                    $scanZip.Dispose()
                 }
                 catch {
                     Write-Warn "Could not read zip - skipping $scanLabel scan."
                     continue
                 }
                 finally {
+                    if ($scanZip) { try { $scanZip.Dispose() } catch {} }
                     if (Test-Path -LiteralPath $scanZipPath) {
                         try { Remove-Item -LiteralPath $scanZipPath -Force } catch {}
                     }
@@ -635,7 +811,7 @@ function Invoke-InteractiveSetup {
     # ========================================================================
     # Step 6: Config Patches
     # ========================================================================
-    Write-Header "Step 6/7: Config Patches"
+    Write-Header "Config Patches"
     Write-Info "Config patches let you toggle common settings (explosions, channels, etc.)"
     Write-Info "You can skip this and manage patches later via Settings > Config Patches."
     Write-Host ""
@@ -646,7 +822,7 @@ function Invoke-InteractiveSetup {
     # ========================================================================
     # Step 7: Summary and Save
     # ========================================================================
-    Write-Header "Step 7/7: Configuration Summary"
+    Write-Header "Configuration Summary"
 
     Show-CurrentConfig -Config $config
 
@@ -670,6 +846,20 @@ function Invoke-InteractiveSetup {
     if (Confirm-Action "Save this configuration?") {
         Save-Config -Config $config
         Write-Success "Configuration saved."
+
+        # Offer to set up a second profile â€” only when there's currently just one
+        $existingProfiles = Get-ProfileList
+        if ($existingProfiles.Count -eq 1) {
+            Write-Host ""
+            Write-Info "You can manage multiple independent instances (e.g. a daily test server)"
+            Write-Info "using profiles. Each profile has its own paths, channel, and mod list."
+            Write-Host ""
+            if (Confirm-Action "Set up an additional profile now?") {
+                # Delegate to the profile menu's create flow
+                $dummyConfig = $config  # profile menu needs a config to copy from
+                $null = Invoke-ProfileMenu -Config $dummyConfig
+            }
+        }
     }
     else {
         Write-Warn "Configuration not saved. You can re-run setup from the Settings menu."
@@ -677,3 +867,5 @@ function Invoke-InteractiveSetup {
 
     return $config
 }
+
+

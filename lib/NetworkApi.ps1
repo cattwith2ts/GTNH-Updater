@@ -17,14 +17,38 @@
 #   Invoke-FileDownload           - Download file with progress display (URL, size
 #                                    in MB, elapsed time), save to cache folder
 #   Test-FileIntegrity            - Verify SHA256 hash of a downloaded file
-#   Get-LatestNightlyUpdater      - Query nightly updater releases API, compare
-#                                    with tracked version, download if newer; fall
-#                                    back to existing local JAR on network failure
 #   Get-ScriptUpdateInfo          - Check for newer script version on GitHub
 #
 # All network operations wrapped in try/catch distinguishing connectivity
 # failures, HTTP errors, and rate limiting.
 # ============================================================================
+
+function Test-IsNetworkException {
+    param([Parameter(Mandatory)]$ex)
+    return ($ex -is [System.Net.WebException] -or
+            $ex.InnerException -is [System.Net.WebException] -or
+            $ex -is [System.Net.Http.HttpRequestException] -or
+            $ex.InnerException -is [System.Net.Http.HttpRequestException])
+}
+
+# ── ETag Cache for GitHub API ─────────────────────────────────────────────────
+# Stores ETags and cached responses to avoid burning rate limit on repeated calls.
+# Key = URI, Value = @{ ETag; Response }
+$script:GitHubETagCache = @{}
+
+function New-ZipUrls {
+    param(
+        [Parameter(Mandatory)][string]$Version,
+        [string]$PackType = 'java17'
+    )
+    $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
+    return [PSCustomObject]@{
+        ServerZipName = "GT_New_Horizons_${Version}_Server_${javaSuffix}.zip"
+        ServerZipUrl  = "$($script:GtnhDownloadsBase)/ServerPacks/GT_New_Horizons_${Version}_Server_${javaSuffix}.zip"
+        ClientZipName = "GT_New_Horizons_${Version}_${javaSuffix}.zip"
+        ClientZipUrl  = "$($script:GtnhDownloadsBase)/Multi_mc_downloads/GT_New_Horizons_${Version}_${javaSuffix}.zip"
+    }
+}
 
 function Invoke-GitHubApi {
     <#
@@ -32,6 +56,7 @@ function Invoke-GitHubApi {
         Wrapper for Invoke-RestMethod with User-Agent header and error handling.
     .DESCRIPTION
         Calls the specified URI with a GTNH-Updater-Script User-Agent header.
+        Supports ETag caching to avoid burning GitHub rate limit on repeated calls.
         Handles HTTP 403 rate-limit responses, other HTTP errors, and network
         connectivity failures. Returns $null on failure, response object on success.
     .PARAMETER Uri
@@ -44,19 +69,54 @@ function Invoke-GitHubApi {
         [string]$Method = 'Get'
     )
 
+    $maxRetries = 1
+    for ($attempt = 0; $attempt -le $maxRetries; $attempt++) {
+        if ($attempt -gt 0) {
+            Start-Sleep -Seconds 2
+            Write-Log "[API] Retry $attempt for $Uri"
+        }
+
     try {
         $headers = @{ 'User-Agent' = 'GTNH-Updater-Script' }
-        $response = Invoke-RestMethod -Uri $Uri -Method $Method -Headers $headers -TimeoutSec 30 -ErrorAction Stop
-        return $response
+
+        # Add If-None-Match header if we have a cached ETag for this URI
+        $cached = $script:GitHubETagCache[$Uri]
+        if ($cached -and $cached.ETag) {
+            $headers['If-None-Match'] = $cached.ETag
+        }
+
+        $response = Invoke-WebRequest -Uri $Uri -Method $Method -Headers $headers -TimeoutSec 30 -UseBasicParsing -ErrorAction Stop
+
+        # Handle 304 Not Modified (some PS7 versions don't throw on 304)
+        if ($response.StatusCode -eq 304 -and $cached -and $cached.Response) {
+            Write-Log "[API] 304 Not Modified for $Uri - using cached response"
+            return $cached.Response
+        }
+
+        # Store ETag from response for future conditional requests
+        $etag = $response.Headers['ETag']
+        if ($etag) {
+            $etagValue = if ($etag -is [System.Collections.IEnumerable] -and $etag -isnot [string]) { $etag[0] } else { $etag }
+            $parsed = $response.Content | ConvertFrom-Json
+            $script:GitHubETagCache[$Uri] = @{ ETag = $etagValue; Response = $parsed }
+            return $parsed
+        }
+
+        return ($response.Content | ConvertFrom-Json)
     }
     catch {
         $ex = $_.Exception
 
-        # Check for HTTP errors (HttpResponseException from Invoke-RestMethod)
+        # Check for HTTP 304 Not Modified - return cached response
         if ($ex -is [Microsoft.PowerShell.Commands.HttpResponseException] -or
             ($ex.Response -and $ex.Response.StatusCode)) {
 
-            $statusCode = $ex.Response.StatusCode.value__
+            $statusCode = if ($ex.Response) { $ex.Response.StatusCode.value__ } else { 0 }
+
+            if ($statusCode -eq 304 -and $cached -and $cached.Response) {
+                Write-Log "[API] 304 Not Modified for $Uri - using cached response"
+                return $cached.Response
+            }
 
             if ($statusCode -eq 403) {
                 # Check for rate-limit reset header
@@ -72,9 +132,13 @@ function Invoke-GitHubApi {
                     Write-Warn "GitHub API returned HTTP 403 (Forbidden). You may be rate-limited."
                 }
                 Write-Log "[WARN] GitHub API 403 for $Uri"
+                # Return cached response if available (better than nothing)
+                if ($cached -and $cached.Response) {
+                    Write-Log "[API] Returning cached response after 403 for $Uri"
+                    return $cached.Response
+                }
             }
             elseif ($statusCode -eq 404) {
-                # 404 is silent - resource does not exist yet (e.g. no releases published)
                 Write-Log "[INFO] GitHub API 404 for $Uri - resource not found, skipping silently."
             }
             else {
@@ -86,16 +150,24 @@ function Invoke-GitHubApi {
                 $ex.InnerException -is [System.Net.WebException] -or
                 $ex -is [System.Net.Http.HttpRequestException] -or
                 $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+            if ($attempt -lt $maxRetries) { continue }  # Retry on network errors
             Write-Err "Network request failed. Check your internet connection."
             Write-Log "[ERROR] Network failure for $Uri - $($ex.Message)"
+            # Return cached response if available (offline resilience)
+            if ($cached -and $cached.Response) {
+                Write-Log "[API] Returning cached response after network failure for $Uri"
+                return $cached.Response
+            }
         }
         else {
-            Write-Err "API request failed: $($ex.Message)"
+            if ($attempt -lt $maxRetries) { continue }  # Retry on unknown errors
+            Write-Err "Request failed: $($ex.Message)"
             Write-Log "[ERROR] API failure for $Uri - $($ex.Message)"
         }
 
         return $null
     }
+    } # end retry loop
 }
 
 function Get-LatestStableRelease {
@@ -192,10 +264,7 @@ function Get-LatestStableRelease {
     }
     catch {
         $ex = $_.Exception
-        if ($ex -is [System.Net.WebException] -or
-            $ex.InnerException -is [System.Net.WebException] -or
-            $ex -is [System.Net.Http.HttpRequestException] -or
-            $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+        if (Test-IsNetworkException $ex) {
             Write-Err "Network request failed. Check your internet connection."
             Write-Log "[ERROR] Network failure for downloads page - $($ex.Message)"
         }
@@ -252,29 +321,22 @@ function Get-LatestStableReleaseFallback {
 
         # Find the exact filename for this version
         $serverFileMatch = [regex]::Match($content, "(GT_New_Horizons_${version}_Server_${javaLabel}[^""]*\.zip)")
-        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
-        $serverZipName = $serverFileMatch.Success ? $serverFileMatch.Groups[1].Value : "GT_New_Horizons_${version}_Server_${javaSuffix}.zip"
-        $serverZipUrl = "$($script:GtnhDownloadsBase)/ServerPacks/$serverZipName"
-
-        # Construct client URL from same version
-        $clientZipName = "GT_New_Horizons_${version}_${javaSuffix}.zip"
-        $clientZipUrl = "$($script:GtnhDownloadsBase)/Multi_mc_downloads/$clientZipName"
+        $urls = New-ZipUrls -Version $version -PackType $PackType
+        $serverZipName = $serverFileMatch.Success ? $serverFileMatch.Groups[1].Value : $urls.ServerZipName
+        $serverZipUrl  = "$($script:GtnhDownloadsBase)/ServerPacks/$serverZipName"
 
         return [PSCustomObject]@{
             Version       = $version
             ServerZipUrl  = $serverZipUrl
             ServerZipName = $serverZipName
-            ClientZipUrl  = $clientZipUrl
-            ClientZipName = $clientZipName
+            ClientZipUrl  = $urls.ClientZipUrl
+            ClientZipName = $urls.ClientZipName
             ReleaseUrl    = 'https://www.gtnewhorizons.com/downloads/'
         }
     }
     catch {
         $ex = $_.Exception
-        if ($ex -is [System.Net.WebException] -or
-            $ex.InnerException -is [System.Net.WebException] -or
-            $ex -is [System.Net.Http.HttpRequestException] -or
-            $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+        if (Test-IsNetworkException $ex) {
             Write-Err "Network request failed. Check your internet connection."
             Write-Log "[ERROR] Network failure for fallback file listing - $($ex.Message)"
         }
@@ -324,6 +386,20 @@ function Invoke-FileDownload {
         }
     }
 
+    # Check for manually-placed file (for users with blocked download sites)
+    $manualDir = Join-Path $script:ScriptDir 'manual'
+    $manualFile = Join-Path $manualDir $fileName
+    if (Test-Path -LiteralPath $manualFile) {
+        Write-Info "Using manually-provided file: $fileName"
+        try {
+            Copy-Item -LiteralPath $manualFile -Destination $OutPath -Force
+            Write-Success "Loaded $Description from manual/ folder."
+            return $true
+        } catch {
+            Write-Warn "Could not copy manual file: $($_.Exception.Message)"
+        }
+    }
+
     Write-Info "Downloading: $Description"
 
     $httpClient = $null
@@ -335,11 +411,36 @@ function Invoke-FileDownload {
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
         # Use HttpClient for streaming download with progress
-        $httpClient = [System.Net.Http.HttpClient]::new()
+        # Configure proxy if set in config
+        $handler = [System.Net.Http.HttpClientHandler]::new()
+        if ($script:ProxyUrl -and $script:ProxyUrl -ne '') {
+            $handler.Proxy = [System.Net.WebProxy]::new($script:ProxyUrl)
+            $handler.UseProxy = $true
+        }
+        $httpClient = [System.Net.Http.HttpClient]::new($handler)
         $httpClient.DefaultRequestHeaders.Add('User-Agent', 'GTNH-Updater-Script')
         $httpClient.Timeout = [TimeSpan]::FromMinutes(10)
 
-        $response = $httpClient.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+        # Use a shorter timeout for the initial connection (catches blocked sites quickly)
+        $connectCts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(30))
+        try {
+            $response = $httpClient.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $connectCts.Token).Result
+        } catch {
+            $innerEx = $_.Exception.InnerException ?? $_.Exception
+            if ($innerEx -is [System.Threading.Tasks.TaskCanceledException] -or $innerEx -is [System.OperationCanceledException]) {
+                Write-Err "Connection timed out after 30 seconds. The download site may be blocked or unreachable."
+                Write-Log "[ERROR] Connection timeout (30s) for $Url"
+                return $false
+            }
+            throw
+        } finally {
+            $connectCts.Dispose()
+        }
+        if ([int]$response.StatusCode -eq 404) {
+            Write-Err "File not found at download URL. The version may not be available for this pack type."
+            Write-Log "[ERROR] Download 404: $Url"
+            return $false
+        }
         $response.EnsureSuccessStatusCode()
 
         $totalBytes = $response.Content.Headers.ContentLength
@@ -367,22 +468,46 @@ function Invoke-FileDownload {
 
                     # Calculate speed (update every 500ms to avoid flicker)
                     if ($speedTimer.ElapsedMilliseconds -gt 500) {
-                        $speedMBs = [math]::Round(($speedBytes / 1MB) / ($speedTimer.ElapsedMilliseconds / 1000), 1)
-                        $speedLabel = "  ${speedMBs} MB/s"
+                        $speedBytesPerSec = ($speedBytes / ($speedTimer.ElapsedMilliseconds / 1000))
+                        $speedMBs = [math]::Round($speedBytesPerSec / 1MB, 1)
+                        if ($speedMBs -gt 0) {
+                            $remainingBytes = $totalBytes - $totalRead
+                            $etaSeconds = [math]::Ceiling($remainingBytes / $speedBytesPerSec)
+                            if ($etaSeconds -lt 60) {
+                                $speedLabel = "  ${speedMBs} MB/s  ~${etaSeconds}s"
+                            } elseif ($etaSeconds -lt 3600) {
+                                $etaMin = [math]::Floor($etaSeconds / 60)
+                                $etaSec = $etaSeconds % 60
+                                $speedLabel = "  ${speedMBs} MB/s  ~${etaMin}m${etaSec}s"
+                            } else {
+                                $speedLabel = "  ${speedMBs} MB/s"
+                            }
+                        } else {
+                            $speedLabel = ''
+                        }
                         $speedBytes = 0
                         $speedTimer.Restart()
                     }
 
                     $progressLine = "  [$bar] ${percent}%  ${downloadedMB}/${totalMB} MB${speedLabel}"
                     # Pad to fixed width to fully overwrite previous line content
-                    $progressLine = $progressLine.PadRight(78)
+                    $progressLine = $progressLine.PadRight((Get-TerminalWidth))
                     Write-Host "`r${progressLine}" -NoNewline -ForegroundColor Gray
                     $lastPercent = $percent
                 }
             }
+            elseif ($speedTimer.ElapsedMilliseconds -gt 500) {
+                # No Content-Length: show downloaded size + speed without percentage
+                $downloadedMB = [math]::Round($totalRead / 1MB, 1)
+                $speedMBs = [math]::Round(($speedBytes / 1MB) / ($speedTimer.ElapsedMilliseconds / 1000), 1)
+                $progressLine = "  Downloading... ${downloadedMB} MB  ${speedMBs} MB/s"
+                Write-Host "`r$($progressLine.PadRight((Get-TerminalWidth)))" -NoNewline -ForegroundColor Gray
+                $speedBytes = 0
+                $speedTimer.Restart()
+            }
         }
 
-        Write-Host "`r$(' ' * 80)" # Clear the progress bar line
+        Write-Host "`r$(' ' * (Get-TerminalWidth))" # Clear the progress bar line
         Write-Host ""
         $stopwatch.Stop()
 
@@ -397,7 +522,7 @@ function Invoke-FileDownload {
 
         # Save to cache folder
         $cacheDir = $script:CacheDir
-        if (-not $cacheDir) { $cacheDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'cache' }
+        if (-not $cacheDir) { $cacheDir = Join-Path $script:ScriptDir 'cache' }
         if (-not (Test-Path -LiteralPath $cacheDir)) {
             New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null
         }
@@ -415,13 +540,10 @@ function Invoke-FileDownload {
     }
     catch {
         # Clear progress bar line on error so it doesn't linger
-        Write-Host "`r$(' ' * 80)"
+        Write-Host "`r$(' ' * (Get-TerminalWidth))"
 
         $ex = $_.Exception
-        if ($ex -is [System.Net.WebException] -or
-            $ex.InnerException -is [System.Net.WebException] -or
-            $ex -is [System.Net.Http.HttpRequestException] -or
-            $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+        if (Test-IsNetworkException $ex) {
             Write-Err "Download failed. Check your internet connection."
             Write-Log "[ERROR] Download network failure for $Url - $($ex.Message)"
         }
@@ -563,10 +685,7 @@ function Get-OfficialModList {
     }
     catch {
         $ex = $_.Exception
-        if ($ex -is [System.Net.WebException] -or
-            $ex.InnerException -is [System.Net.WebException] -or
-            $ex -is [System.Net.Http.HttpRequestException] -or
-            $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+        if (Test-IsNetworkException $ex) {
             Write-Log "[WARN] Could not fetch mod list for $Version (network error)"
         }
         else {
@@ -617,7 +736,7 @@ function Get-WebsiteReleases {
             return $null
         }
 
-        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
+        $javaSuffix = $PackType -eq 'java17' ? 'Java_17' : 'Java_8'
         $releases = @()
 
         foreach ($m in $regexMatches) {
@@ -632,10 +751,34 @@ function Get-WebsiteReleases {
                 $date = $Matches[1]
             }
 
-            $serverZipName = "GT_New_Horizons_${version}_Server_${javaSuffix}.zip"
-            $serverZipUrl = "$($script:GtnhDownloadsBase)/ServerPacks/$serverZipName"
-            $clientZipName = "GT_New_Horizons_${version}_${javaSuffix}.zip"
-            $clientZipUrl = "$($script:GtnhDownloadsBase)/Multi_mc_downloads/$clientZipName"
+            # Parse actual download URLs from the page links for this version
+            # Look for links containing this version string and the Java suffix
+            $versionEscaped = [regex]::Escape($version)
+            $serverZipUrl = $null
+            $serverZipName = $null
+            $clientZipUrl = $null
+            $clientZipName = $null
+
+            foreach ($link in $response.Links) {
+                $href = $link.href
+                if (-not $href -or $href -notmatch $versionEscaped -or $href -notmatch '\.zip$') { continue }
+                if ($href -notmatch $javaSuffix) { continue }
+
+                if ($href -match 'ServerPacks') {
+                    $serverZipUrl = $href
+                    $serverZipName = Split-Path -Leaf $href
+                } elseif ($href -match 'Multi_mc_downloads') {
+                    $clientZipUrl = $href
+                    $clientZipName = Split-Path -Leaf $href
+                }
+            }
+
+            # Fallback to constructed URL if parsing failed
+            if (-not $serverZipUrl -or -not $clientZipUrl) {
+                $fallbackUrls = New-ZipUrls -Version $version -PackType $PackType
+                if (-not $serverZipUrl) { $serverZipUrl = $fallbackUrls.ServerZipUrl; $serverZipName = $fallbackUrls.ServerZipName }
+                if (-not $clientZipUrl) { $clientZipUrl = $fallbackUrls.ClientZipUrl; $clientZipName = $fallbackUrls.ClientZipName }
+            }
 
             $releases += [PSCustomObject]@{
                 Version       = $version
@@ -657,10 +800,7 @@ function Get-WebsiteReleases {
     }
     catch {
         $ex = $_.Exception
-        if ($ex -is [System.Net.WebException] -or
-            $ex.InnerException -is [System.Net.WebException] -or
-            $ex -is [System.Net.Http.HttpRequestException] -or
-            $ex.InnerException -is [System.Net.Http.HttpRequestException]) {
+        if (Test-IsNetworkException $ex) {
             Write-Err "Network request failed. Check your internet connection."
             Write-Log "[ERROR] Network failure for version history page - $($ex.Message)"
         }
@@ -710,8 +850,11 @@ function Get-ScriptUpdateInfo {
         $base = if ($v -match '^(\d+\.\d+[\.\d]*)') { $Matches[1] } else { '0.0.0' }
         $parts = $base -split '\.' | ForEach-Object { [int]$_ }
         while ($parts.Count -lt 4) { $parts += 0 }
-        # Pre-release suffix lowers the version (beta < stable)
-        $pre = if ($v -match '-(alpha|beta|rc)') { 0 } else { 1 }
+        # Pre-release suffix lowers the version: alpha(1) < beta(2) < rc(3) < stable(4)
+        $pre = 4  # stable (no suffix)
+        if ($v -match '-alpha') { $pre = 1 }
+        elseif ($v -match '-beta') { $pre = 2 }
+        elseif ($v -match '-rc') { $pre = 3 }
         return $parts + $pre
     }
     $localParts  = & $parseVer $currentVer
@@ -732,93 +875,5 @@ function Get-ScriptUpdateInfo {
         DownloadUrl = $downloadUrl
         ReleaseUrl  = $release.html_url
         Body        = $release.body
-    }
-}
-
-
-
-function Get-LatestNightlyUpdater {
-    <#
-    .SYNOPSIS
-        Check for and download the latest nightly updater JAR.
-    .DESCRIPTION
-        Queries the nightly updater GitHub releases API, compares with the
-        tracked version in config, downloads if newer. Falls back to existing
-        local JAR on network failure. Returns the path to the JAR file or $null.
-    .PARAMETER Config
-        The config PSCustomObject containing NightlyUpdaterVersion.
-    .OUTPUTS
-        Path to the nightly updater JAR file, or $null if unavailable.
-    #>
-    param(
-        [Parameter(Mandatory)][PSCustomObject]$Config
-    )
-
-    $updaterDir = $script:NightlyUpdaterDir
-
-    # Ensure the updater directory exists
-    if (-not (Test-Path -LiteralPath $updaterDir)) {
-        New-Item -Path $updaterDir -ItemType Directory -Force | Out-Null
-    }
-
-    # Find existing local JAR
-    $existingJar = Get-ChildItem -LiteralPath $updaterDir -Filter '*.jar' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-
-    # Query GitHub for latest release
-    $release = Invoke-GitHubApi -Uri $script:NightlyUpdaterApi
-
-    if (-not $release) {
-        # Network failed - fall back to existing local JAR
-        if ($existingJar) {
-            Write-Warn "Could not check for nightly updater updates. Using existing local JAR."
-            return $existingJar.FullName
-        }
-        else {
-            Write-Err "Cannot download nightly updater and no local copy exists."
-            return $null
-        }
-    }
-
-    $latestVersion = $release.tag_name
-    $currentVersion = $Config.NightlyUpdaterVersion ?? ''
-
-    # Compare versions - download if newer or no local copy
-    if ($latestVersion -ne $currentVersion -or -not $existingJar) {
-        Write-Step "Updating nightly updater: $currentVersion -> $latestVersion"
-
-        # Find the .jar asset
-        $jarAsset = $release.assets | Where-Object { $_.name -match '\.jar$' } | Select-Object -First 1
-
-        if (-not $jarAsset) {
-            Write-Warn "No JAR asset found in nightly updater release."
-            if ($existingJar) {
-                return $existingJar.FullName
-            }
-            return $null
-        }
-
-        $jarPath = Join-Path $updaterDir $jarAsset.name
-        $downloaded = Invoke-FileDownload -Url $jarAsset.browser_download_url -OutPath $jarPath -Description 'nightly updater JAR'
-
-        if ($downloaded) {
-            # Update config version
-            $Config.NightlyUpdaterVersion = $latestVersion
-            Save-Config -Config $Config
-            return $jarPath
-        }
-        else {
-            # Download failed - fall back to existing
-            if ($existingJar) {
-                Write-Warn "Download failed. Using existing nightly updater JAR."
-                return $existingJar.FullName
-            }
-            Write-Err "Failed to download nightly updater and no local copy exists."
-            return $null
-        }
-    }
-    else {
-        Write-Info "Nightly updater is up to date ($latestVersion)."
-        return $existingJar.FullName
     }
 }

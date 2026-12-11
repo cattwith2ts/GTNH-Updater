@@ -20,13 +20,14 @@ function Get-ServerPreservationList {
     return @(
         'config/JourneyMapServer'
         'serverutilities'
+        'opencomputers'
+        'visualprospecting'
         'ops.json'
         'whitelist.json'
         'banned-players.json'
         'banned-ips.json'
         'usercache.json'
         'server.properties'
-        'opencomputers'
     )
 }
 
@@ -38,15 +39,24 @@ function Get-ClientPreservationList {
     return @(
         'journeymap'
         'config/journeymap'
-        'options.txt'
-        'servers.dat'
-        'optionsof.txt'
-        'optionsnf.txt'
+        'visualprospecting'
+        'TCNodeTracker'
+        'saves'
+        'schematics'
+        'screenshots'
+        'shaderpacks'
         'resourcepacks'
         'opencomputers'
+        'maps'
+        'options.txt'
+        'optionsof.txt'
+        'optionsnf.txt'
+        'servers.dat'
+        'localconfig.cfg'
+        'BotaniaVars.dat'
         'config/NEI'
         'config/shaders.properties'
-        'maps'
+        'config/vendingmachine'
     )
 }
 
@@ -78,6 +88,7 @@ function Invoke-PreserveFiles {
     }
 
     $failedItems = @()
+    $preservedCount = 0
 
     foreach ($item in $preserveList) {
         $sourcePath = Join-Path $InstancePath ($item -replace '[/\\]', [IO.Path]::DirectorySeparatorChar.ToString())
@@ -97,16 +108,19 @@ function Invoke-PreserveFiles {
                     Copy-Item -LiteralPath $sourcePath -Destination $destPath -Force
                 }
 
-                Write-Info "Preserved: $item"
+                $preservedCount++
                 Write-Log "[PRESERVE] Preserved: $item"
             }
             catch {
                 Write-Err "Failed to preserve '$item': $($_.Exception.Message)"
                 Write-Log "[ERROR] Preserve failed for '$item': $($_.Exception.ToString())"
-                Write-Log "[ERROR] Preservation failed for '$item': $($_.Exception.ToString())"
                 $failedItems += $item
             }
         }
+    }
+
+    if ($preservedCount -gt 0) {
+        Write-Info "Preserved $preservedCount item(s)"
     }
 
     return $failedItems.Count -eq 0
@@ -136,6 +150,8 @@ function Invoke-RestoreFiles {
 
     $preserveList = $Target -eq 'server' ? (Get-ServerPreservationList) : (Get-ClientPreservationList)
 
+    $restoredCount = 0
+
     foreach ($item in $preserveList) {
         $sourcePath = Join-Path $TempDir ($item -replace '[/\\]', [IO.Path]::DirectorySeparatorChar.ToString())
         $destPath = Join-Path $InstancePath ($item -replace '[/\\]', [IO.Path]::DirectorySeparatorChar.ToString())
@@ -151,21 +167,26 @@ function Invoke-RestoreFiles {
                 if ((Get-Item -LiteralPath $sourcePath).PSIsContainer) {
                     # Remove existing directory first to avoid merge conflicts
                     if (Test-Path -LiteralPath $destPath) {
+                        $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
                         Remove-Item -LiteralPath $destPath -Recurse -Force
+                        $ProgressPreference = $oldProgress
                     }
                     Copy-Item -LiteralPath $sourcePath -Destination $destPath -Recurse -Force
                 } else {
                     Copy-Item -LiteralPath $sourcePath -Destination $destPath -Force
                 }
 
-                Write-Info "Restored: $item"
+                $restoredCount++
                 Write-Log "[RESTORE] Restored: $item"
             }
             catch {
                 Write-Err "Failed to restore '$item': $($_.Exception.Message)"
                 Write-Log "[ERROR] Restore failed for '$item': $($_.Exception.ToString())"
-                Write-Log "[ERROR] Restoration failed for '$item': $($_.Exception.ToString())"
             }
         }
+    }
+
+    if ($restoredCount -gt 0) {
+        Write-Info "Restored $restoredCount item(s)"
     }
 }
