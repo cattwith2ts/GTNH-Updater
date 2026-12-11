@@ -108,8 +108,8 @@ function Get-LatestStableRelease {
         releases - GitHub releases only contain nightly builds.
 
         The page contains direct links like:
-          Server: https://downloads.gtnewhorizons.com/ServerPacks/GT_New_Horizons_X.Y.Z_Server_Java_17-25.zip
-          Client: https://downloads.gtnewhorizons.com/Multi_mc_downloads/GT_New_Horizons_X.Y.Z_Java_17-25.zip
+          Server: https://downloads.gtnewhorizons.com/ServerPacks/GT_New_Horizons_X.Y.Z_Server_Java_17-26.zip
+          Client: https://downloads.gtnewhorizons.com/Multi_mc_downloads/GT_New_Horizons_X.Y.Z_Java_17-26.zip
     .PARAMETER PackType
         The Java version: 'java17' or 'java8'. Defaults to 'java17'.
     .OUTPUTS
@@ -168,14 +168,14 @@ function Get-LatestStableRelease {
 
         # Fallback: construct URLs from known patterns if link parsing failed
         if (-not $serverZipUrl) {
-            $javaSuffix = $PackType -eq 'java17' ? 'Java_17-25' : 'Java_8'
+            $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
             $serverZipName = "GT_New_Horizons_${version}_Server_${javaSuffix}.zip"
             $serverZipUrl = "$($script:GtnhDownloadsBase)/ServerPacks/$serverZipName"
             Write-Log "[STABLE] Server URL constructed from pattern: $serverZipUrl"
         }
 
         if (-not $clientZipUrl) {
-            $javaSuffix = $PackType -eq 'java17' ? 'Java_17-25' : 'Java_8'
+            $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
             $clientZipName = "GT_New_Horizons_${version}_${javaSuffix}.zip"
             $clientZipUrl = "$($script:GtnhDownloadsBase)/Multi_mc_downloads/$clientZipName"
             Write-Log "[STABLE] Client URL constructed from pattern: $clientZipUrl"
@@ -252,7 +252,7 @@ function Get-LatestStableReleaseFallback {
 
         # Find the exact filename for this version
         $serverFileMatch = [regex]::Match($content, "(GT_New_Horizons_${version}_Server_${javaLabel}[^""]*\.zip)")
-        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-25' : 'Java_8'
+        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
         $serverZipName = $serverFileMatch.Success ? $serverFileMatch.Groups[1].Value : "GT_New_Horizons_${version}_Server_${javaSuffix}.zip"
         $serverZipUrl = "$($script:GtnhDownloadsBase)/ServerPacks/$serverZipName"
 
@@ -586,8 +586,8 @@ function Get-WebsiteReleases {
 
         Each entry includes the version string, release type (Stable or Beta),
         and constructed download URLs following the standard naming convention:
-          Server: https://downloads.gtnewhorizons.com/ServerPacks/GT_New_Horizons_{VERSION}_Server_Java_17-25.zip
-          Client: https://downloads.gtnewhorizons.com/Multi_mc_downloads/GT_New_Horizons_{VERSION}_Java_17-25.zip
+          Server: https://downloads.gtnewhorizons.com/ServerPacks/GT_New_Horizons_{VERSION}_Server_Java_17-26.zip
+          Client: https://downloads.gtnewhorizons.com/Multi_mc_downloads/GT_New_Horizons_{VERSION}_Java_17-26.zip
     .PARAMETER PackType
         The Java version: 'java17' or 'java8'. Defaults to 'java17'.
     .OUTPUTS
@@ -617,7 +617,7 @@ function Get-WebsiteReleases {
             return $null
         }
 
-        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-25' : 'Java_8'
+        $javaSuffix = $PackType -eq 'java17' ? 'Java_17-26' : 'Java_8'
         $releases = @()
 
         foreach ($m in $regexMatches) {
