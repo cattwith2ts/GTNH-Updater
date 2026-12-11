@@ -60,7 +60,7 @@ $script:ScriptUpdateApi = 'https://api.github.com/repos/HELLSANGEL19/GTNH-Update
 
 # Folder lists for deletion during updates
 $script:ServerFoldersToDelete = @('config', 'libraries', 'mods', 'resources', 'scripts')
-$script:ClientFoldersToDelete = @('config', 'mods', 'serverutilities', 'resources', 'scripts')
+$script:ClientFoldersToDelete = @('config', 'mods', 'resources', 'scripts')
 
 # Java 17+ specific files to delete for server updates
 $script:ServerJava17FilesToDelete = @('lwjgl3ify-forgePatches.jar', 'java9args.txt', 'startserver-java9.bat', 'startserver-java9.sh')
